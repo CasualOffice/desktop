@@ -158,6 +158,7 @@ jobs:
             paths-ignore:
               - docx
               - sheets
+              - pdf
               - '**/dist'
               - '**/demo-dist'
       - uses: github/codeql-action/analyze@v3
