@@ -126,6 +126,19 @@ jobs:
           pnpm install --no-frozen-lockfile
           pnpm --filter @casualoffice/sheets build
 
+      - name: Clone pdf editor (main, with design-system submodule)
+        run: |
+          # The Casual PDF editor links @schnsrw/design-system via a pnpm
+          # override to a vendored submodule at vendor/design-system. No Univer
+          # fork — a plain install + vite build suffices. .gitmodules uses SSH;
+          # rewrite to HTTPS so the public submodule clones without a deploy key.
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git clone --depth 1 --branch main \
+            https://github.com/CasualOffice/pdf.git pdf
+          git -C pdf submodule update --init --recursive --depth 1 \
+            vendor/design-system
+          (cd pdf && pnpm install --no-frozen-lockfile)
+
       - name: Build docx editor
         working-directory: docx/docx-editor/examples/vite
         run: bun run build
@@ -139,6 +152,11 @@ jobs:
         # --base=./ so the bundled /assets paths resolve under the /sheets/ mount.
         run: pnpm exec vite build --base=./
 
+      - name: Build pdf editor
+        working-directory: pdf/apps/web
+        # --base=./ so the bundled /assets paths resolve under the /pdf/ mount.
+        run: pnpm exec vite build --base=./
+
       - name: Copy editor dists into shell
         working-directory: apps/shell
         run: ./scripts/copy-editors.sh
@@ -148,14 +166,14 @@ jobs:
         # without a relative base) — that produces a blank editor window.
         run: |
           fail=0
-          for ed in docx sheets; do
+          for ed in docx sheets pdf; do
             if grep -Eq '(src|href)="/(assets|favicon)' "apps/shell/public/$ed/index.html"; then
               echo "ERROR: $ed editor has absolute asset paths (build with --base=./)" >&2
               grep -E '(src|href)="/(assets|favicon)' "apps/shell/public/$ed/index.html" >&2
               fail=1
             fi
           done
-          [ "$fail" = "0" ] && echo "OK: docx + sheets bundles use relative asset paths."
+          [ "$fail" = "0" ] && echo "OK: docx + sheets + pdf bundles use relative asset paths."
           exit $fail
 
       - name: Upload editor bundles
