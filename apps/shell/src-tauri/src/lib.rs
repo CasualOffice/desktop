@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod ai_local;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1879,7 +1881,25 @@ struct DocopsLlmArgs {
 ///  - Any provider reachable from the machine works (Anthropic, OpenAI,
 ///    Ollama, llama.cpp) via the LLM_* env vars.
 #[tauri::command]
-async fn docops_llm_call(args: DocopsLlmArgs) -> Result<serde_json::Value, String> {
+async fn docops_llm_call(
+    app: AppHandle,
+    args: DocopsLlmArgs,
+    ai_state: tauri::State<'_, ai_local::AiLocalState>,
+) -> Result<serde_json::Value, String> {
+    // If a local model worker is running, route through it.
+    // Streaming tokens are emitted as ai:stream-token events while this awaits.
+    if ai_state.worker.lock().unwrap().is_some() {
+        return ai_local::run_local_infer(
+            ai_state.worker.clone(),
+            app,
+            args.messages,
+            args.tools,
+            args.system,
+            args.max_tokens,
+        )
+        .await;
+    }
+
     let endpoint = std::env::var("LLM_ENDPOINT")
         .unwrap_or_else(|_| "https://api.anthropic.com/v1/messages".to_string());
 
@@ -1983,6 +2003,7 @@ pub fn run() {
             app.manage(SaveState::default());
             app.manage(DirtyState::default());
             app.manage(WatchState::default());
+            app.manage(ai_local::AiLocalState::new());
 
             // Guard the launcher window too. In same-window open mode the
             // launcher ("main") navigates in-place into the editor, so without
@@ -2068,6 +2089,14 @@ pub fn run() {
             casual_store_get,
             casual_store_set,
             docops_llm_call,
+            ai_local::ai_system_info,
+            ai_local::ai_list_models,
+            ai_local::ai_download_model,
+            ai_local::ai_delete_model,
+            ai_local::ai_load_model,
+            ai_local::ai_unload_model,
+            ai_local::ai_get_active_model,
+            ai_local::ai_local_infer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

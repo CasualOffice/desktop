@@ -1,0 +1,775 @@
+// Copyright 2026 Casual Office
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Offline AI — process manager, system detection, and Tauri command surface.
+//!
+//! Inference runs in a separate `ai-worker` OS process (see `src/bin/ai_worker.rs`).
+//! This module starts/stops that process, forwards requests to it, and streams
+//! tokens back to the frontend via Tauri events.
+//!
+//! Process isolation means:
+//!   - An llama.cpp crash or OOM in the worker never affects the main app.
+//!   - The OS can kill an overloaded worker; the editor keeps working.
+//!   - The worker can be restarted without reloading any open document.
+//!
+//! Streaming: each token is emitted as `ai:stream-token { id, text }` immediately
+//! as the worker sends it.  The final `docops_llm_call` return value is the
+//! complete assembled response in Anthropic format — backward-compatible with
+//! the existing `DesktopTransport`.
+//!
+//! GPU: on macOS, when this crate is compiled with `features = ["metal"]`
+//! (automatic via the `[target.'cfg(target_os = "macos")'.dependencies]` entry in
+//! `Cargo.toml`), `ai-worker` is also compiled with Metal and llama.cpp uses the
+//! GPU automatically.  Apple Silicon's unified memory means no upload overhead.
+
+use std::io::{BufRead, BufReader, Write as IoWrite};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use serde::Serialize;
+use sysinfo::System;
+use tauri::{AppHandle, Emitter, Manager};
+
+// ── System detection ────────────────────────────────────────────────────────
+
+/// True when the ai-worker binary was compiled with Metal support (macOS only).
+/// Determined at compile time via the crate feature — no runtime probe needed.
+const HAS_METAL: bool = cfg!(feature = "metal");
+
+/// True when compiled with CUDA support.
+const HAS_CUDA: bool = cfg!(feature = "cuda");
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    pub total_ram_bytes: u64,
+    pub available_ram_bytes: u64,
+    pub has_metal: bool,
+    pub has_cuda: bool,
+    /// Human-readable acceleration note shown in the UI.
+    pub acceleration: String,
+}
+
+fn detect_system() -> SystemInfo {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    let available = sys.available_memory();
+
+    let acceleration = if HAS_METAL {
+        "Apple GPU (Metal) — fast".to_string()
+    } else if HAS_CUDA {
+        "NVIDIA GPU (CUDA) — fast".to_string()
+    } else {
+        "CPU only — responses may be slow on large models".to_string()
+    };
+
+    SystemInfo {
+        total_ram_bytes: total,
+        available_ram_bytes: available,
+        has_metal: HAS_METAL,
+        has_cuda: HAS_CUDA,
+        acceleration,
+    }
+}
+
+// ── Model catalog ────────────────────────────────────────────────────────────
+
+struct CatalogEntry {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    size_bytes: u64,
+    /// Minimum system RAM needed on CPU.  On Metal/CUDA the GPU handles
+    /// memory separately so this threshold is not enforced.
+    min_ram_bytes: u64,
+    filename: &'static str,
+    url: &'static str,
+}
+
+const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry {
+        id: "qwen2.5-0.5b-q4",
+        name: "Qwen 2.5 Mini (0.5B)",
+        description: "Fastest. Good for simple queries and low-RAM devices.",
+        size_bytes: 397_000_000,
+        min_ram_bytes: 2 * 1024 * 1024 * 1024,  // 2 GB
+        filename: "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+    },
+    CatalogEntry {
+        id: "qwen2.5-1.5b-q4",
+        name: "Qwen 2.5 Small (1.5B)",
+        description: "Recommended. Good quality for most document and sheet tasks.",
+        size_bytes: 986_000_000,
+        min_ram_bytes: 4 * 1024 * 1024 * 1024,  // 4 GB
+        filename: "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+    },
+    CatalogEntry {
+        id: "qwen2.5-3b-q4",
+        name: "Qwen 2.5 Medium (3B)",
+        description: "Higher quality. Better at multi-step tasks. Needs ~4 GB RAM.",
+        size_bytes: 1_930_000_000,
+        min_ram_bytes: 6 * 1024 * 1024 * 1024,  // 6 GB
+        filename: "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+    },
+];
+
+// ── Path helpers ─────────────────────────────────────────────────────────────
+
+fn models_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("ai_models")
+}
+
+/// Locate the `ai-worker` sidecar binary.
+///
+/// In development (`cargo tauri dev`): next to the main executable in
+/// `target/debug/`.  In a production app bundle: Tauri places external
+/// binaries in the same directory as the main executable.
+fn worker_bin_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dir = exe.parent().ok_or("executable has no parent directory")?;
+
+    let name = if cfg!(windows) { "ai-worker.exe" } else { "ai-worker" };
+
+    // Primary: same directory as the app binary (works for dev + bundle)
+    let candidate = dir.join(name);
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+
+    // macOS app bundle: binary is in Contents/MacOS/, also check Contents/Resources/
+    #[cfg(target_os = "macos")]
+    if let Some(resources) = dir.parent().map(|p| p.join("Resources").join(name)) {
+        if resources.exists() {
+            return Ok(resources);
+        }
+    }
+
+    Err(format!(
+        "ai-worker not found in {} — run `cargo build` first",
+        dir.display()
+    ))
+}
+
+// ── Worker process state ──────────────────────────────────────────────────────
+
+/// A line parsed from the worker's stdout.
+enum WorkerLine {
+    Token { id: String, text: String },
+    Done { id: String },
+    Error { id: String, message: String },
+}
+
+/// Handle to the long-lived worker process.
+///
+/// The worker stays alive between inference requests (model loaded once).
+/// One request runs at a time — the caller holds the `AiLocalState` mutex
+/// for the duration of each inference so requests queue naturally.
+pub struct AiWorkerHandle {
+    pub model_id: String,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    /// Background thread sends parsed lines from worker stdout.
+    line_rx: mpsc::Receiver<WorkerLine>,
+    /// Kept to ensure the thread lives as long as the handle.
+    _reader: thread::JoinHandle<()>,
+}
+
+pub struct AiLocalState {
+    pub worker: Arc<Mutex<Option<AiWorkerHandle>>>,
+}
+
+impl AiLocalState {
+    pub fn new() -> Self {
+        Self {
+            worker: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Spawn the worker process and start the background stdout reader.
+fn start_worker(model_path: &PathBuf) -> Result<AiWorkerHandle, String> {
+    let bin = worker_bin_path()?;
+    if !bin.exists() {
+        return Err(format!("ai-worker binary not found at {}", bin.display()));
+    }
+
+    let mut child = std::process::Command::new(&bin)
+        .arg(model_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit()) // worker logs go to main process stderr
+        .spawn()
+        .map_err(|e| format!("spawn ai-worker: {e}"))?;
+
+    let stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+
+    let (tx, rx) = mpsc::channel::<WorkerLine>();
+    let reader = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) if !l.trim().is_empty() => l,
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let id = v["id"].as_str().unwrap_or("").to_string();
+                match v["t"].as_str() {
+                    Some("tok") => {
+                        let text = v["v"].as_str().unwrap_or("").to_string();
+                        if tx.send(WorkerLine::Token { id, text }).is_err() {
+                            break;
+                        }
+                    }
+                    Some("done") => {
+                        if tx.send(WorkerLine::Done { id }).is_err() {
+                            break;
+                        }
+                    }
+                    Some("err") => {
+                        let message = v["v"].as_str().unwrap_or("unknown error").to_string();
+                        if tx.send(WorkerLine::Error { id, message }).is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Sending to a closed receiver is fine; the reader exits silently.
+    });
+
+    // Give the worker a moment to load the model before declaring ready.
+    // The caller (`ai_load_model`) waits for the "ready" signal by trying
+    // a no-op inference.  For now we just let it proceed — the model load
+    // time is absorbed into the first real request.
+
+    Ok(AiWorkerHandle {
+        model_id: String::new(), // filled by caller
+        child,
+        stdin,
+        line_rx: rx,
+        _reader: reader,
+    })
+}
+
+// ── Download progress event payload ──────────────────────────────────────────
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    model_id: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+}
+
+// ── Serialisable types returned to the frontend ───────────────────────────────
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub size_bytes: u64,
+    pub downloaded: bool,
+    pub active: bool,
+    /// False when the system lacks the RAM to run this model without a GPU.
+    pub compatible: bool,
+    /// Human-readable note when `compatible` is false, or a performance tip.
+    pub compatibility_note: Option<String>,
+}
+
+// ── Tauri commands ────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn ai_system_info() -> SystemInfo {
+    detect_system()
+}
+
+#[tauri::command]
+pub async fn ai_list_models(
+    app: AppHandle,
+    state: tauri::State<'_, AiLocalState>,
+) -> Result<Vec<ModelInfo>, String> {
+    let dir = models_dir(&app);
+    let sys = detect_system();
+    let active_id = state
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|w| w.model_id.clone());
+
+    let has_gpu = sys.has_metal || sys.has_cuda;
+
+    Ok(CATALOG
+        .iter()
+        .map(|e| {
+            let compatible = has_gpu || sys.total_ram_bytes >= e.min_ram_bytes;
+            let compatibility_note = if !compatible {
+                Some(format!(
+                    "Needs {} RAM on CPU (you have {})",
+                    fmt_bytes(e.min_ram_bytes),
+                    fmt_bytes(sys.total_ram_bytes)
+                ))
+            } else if !has_gpu {
+                Some("CPU only — responses will be slow".to_string())
+            } else {
+                None
+            };
+
+            ModelInfo {
+                id: e.id.to_string(),
+                name: e.name.to_string(),
+                description: e.description.to_string(),
+                size_bytes: e.size_bytes,
+                downloaded: dir.join(e.filename).exists(),
+                active: active_id.as_deref() == Some(e.id),
+                compatible,
+                compatibility_note,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), String> {
+    let entry = CATALOG
+        .iter()
+        .find(|e| e.id == model_id)
+        .ok_or_else(|| format!("unknown model id: {model_id}"))?;
+
+    let dir = models_dir(&app);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+
+    let dest = dir.join(entry.filename);
+    let tmp = dir.join(format!("{}.part", entry.filename));
+
+    let resp = reqwest::Client::new()
+        .get(entry.url)
+        .send()
+        .await
+        .map_err(|e| format!("request: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("server returned {}", resp.status()));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(entry.size_bytes);
+    let mut downloaded_bytes: u64 = 0;
+
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create: {e}"))?;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("stream: {e}"))?;
+        file.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
+        downloaded_bytes += bytes.len() as u64;
+        let _ = app.emit(
+            "ai:download-progress",
+            DownloadProgress {
+                model_id: model_id.clone(),
+                downloaded_bytes,
+                total_bytes,
+            },
+        );
+    }
+
+    drop(file);
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("rename: {e}"))?;
+    let _ = app.emit("ai:download-complete", &model_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ai_delete_model(
+    app: AppHandle,
+    model_id: String,
+    state: tauri::State<'_, AiLocalState>,
+) -> Result<(), String> {
+    // Unload first if this model is active.
+    kill_worker_if_id(&state.worker, &model_id);
+
+    let entry = CATALOG
+        .iter()
+        .find(|e| e.id == model_id)
+        .ok_or_else(|| format!("unknown model id: {model_id}"))?;
+
+    let path = models_dir(&app).join(entry.filename);
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("delete: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ai_load_model(
+    app: AppHandle,
+    model_id: String,
+    state: tauri::State<'_, AiLocalState>,
+) -> Result<(), String> {
+    let entry = CATALOG
+        .iter()
+        .find(|e| e.id == model_id)
+        .ok_or_else(|| format!("unknown model id: {model_id}"))?;
+
+    let path = models_dir(&app).join(entry.filename);
+    if !path.exists() {
+        return Err(format!("model not downloaded: {}", entry.filename));
+    }
+
+    // Kill any currently running worker before loading a new one.
+    kill_worker_any(&state.worker);
+
+    let mut handle = tauri::async_runtime::spawn_blocking(move || start_worker(&path))
+        .await
+        .map_err(|e| format!("spawn: {e}"))??;
+
+    handle.model_id = model_id;
+
+    *state.worker.lock().unwrap() = Some(handle);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ai_unload_model(state: tauri::State<'_, AiLocalState>) {
+    kill_worker_any(&state.worker);
+}
+
+#[tauri::command]
+pub fn ai_get_active_model(state: tauri::State<'_, AiLocalState>) -> Option<String> {
+    state
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|w| w.model_id.clone())
+}
+
+#[tauri::command]
+pub async fn ai_local_infer(
+    app: AppHandle,
+    messages: serde_json::Value,
+    tools: serde_json::Value,
+    system: String,
+    max_tokens: u32,
+    state: tauri::State<'_, AiLocalState>,
+) -> Result<serde_json::Value, String> {
+    run_local_infer(state.worker.clone(), app, messages, tools, system, max_tokens).await
+}
+
+// ── Core inference (also called from docops_llm_call in lib.rs) ───────────────
+
+pub async fn run_local_infer(
+    worker_arc: Arc<Mutex<Option<AiWorkerHandle>>>,
+    app: AppHandle,
+    messages: serde_json::Value,
+    tools: serde_json::Value,
+    system: String,
+    max_tokens: u32,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = worker_arc.lock().unwrap();
+        let handle = guard.as_mut().ok_or("no local model loaded")?;
+
+        let req_id = format!("r{:08x}", monotonic_ns());
+        let prompt = build_qwen_prompt(&system, &messages, &tools)?;
+
+        // Write the request to the worker's stdin.
+        let req_json = serde_json::json!({
+            "id": req_id,
+            "prompt": prompt,
+            "maxTokens": max_tokens,
+        });
+        writeln!(handle.stdin, "{}", req_json).map_err(|e| format!("write request: {e}"))?;
+
+        // Per-token timeout: if no new output arrives within this window the
+        // worker is considered hung and is killed.
+        let token_timeout = Duration::from_secs(60);
+        let mut assembled = String::new();
+        let mut tool_call_buf = String::new();
+
+        loop {
+            match handle.line_rx.recv_timeout(token_timeout) {
+                Ok(WorkerLine::Token { id, text }) if id == req_id => {
+                    assembled.push_str(&text);
+                    tool_call_buf.push_str(&text);
+                    // Emit streaming event so the frontend can render tokens live.
+                    let _ = app.emit(
+                        "ai:stream-token",
+                        serde_json::json!({"id": req_id, "text": text}),
+                    );
+                }
+                Ok(WorkerLine::Done { id }) if id == req_id => {
+                    break;
+                }
+                Ok(WorkerLine::Error { id, message }) if id == req_id => {
+                    return Err(message);
+                }
+                Ok(_) => {
+                    // Event from a previous/stale request — discard.
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Worker hasn't produced a token in 60 s — kill it.
+                    handle.child.kill().ok();
+                    *guard = None;
+                    let _ = app.emit(
+                        "ai:stream-error",
+                        serde_json::json!({"id": req_id, "message": "inference timed out"}),
+                    );
+                    return Err("inference timed out (60 s per token)".to_string());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Worker process exited unexpectedly.
+                    *guard = None;
+                    let _ = app.emit(
+                        "ai:stream-error",
+                        serde_json::json!({"id": req_id, "message": "worker process exited"}),
+                    );
+                    return Err("worker process exited unexpectedly".to_string());
+                }
+            }
+        }
+
+        let _ = app.emit("ai:stream-done", serde_json::json!({"id": req_id}));
+
+        // Clean up stop sequences from the assembled output.
+        let text = assembled
+            .find("<|im_end|>")
+            .map(|p| &assembled[..p])
+            .unwrap_or(&assembled)
+            .trim()
+            .to_string();
+
+        parse_to_anthropic_response(&text)
+    })
+    .await
+    .map_err(|e| format!("spawn: {e}"))?
+}
+
+// ── Worker lifecycle helpers ──────────────────────────────────────────────────
+
+fn kill_worker_if_id(arc: &Arc<Mutex<Option<AiWorkerHandle>>>, id: &str) {
+    let mut guard = arc.lock().unwrap();
+    if guard.as_ref().map(|w| w.model_id.as_str()) == Some(id) {
+        if let Some(ref mut w) = *guard {
+            w.child.kill().ok();
+        }
+        *guard = None;
+    }
+}
+
+fn kill_worker_any(arc: &Arc<Mutex<Option<AiWorkerHandle>>>) {
+    let mut guard = arc.lock().unwrap();
+    if let Some(ref mut w) = *guard {
+        w.child.kill().ok();
+    }
+    *guard = None;
+}
+
+// ── Prompt building ───────────────────────────────────────────────────────────
+
+/// Converts Anthropic-format messages + tools to a Qwen2.5 chatml prompt string.
+pub fn build_qwen_prompt(
+    system: &str,
+    messages: &serde_json::Value,
+    tools: &serde_json::Value,
+) -> Result<String, String> {
+    let mut p = String::with_capacity(4096);
+
+    p.push_str("<|im_start|>system\n");
+    p.push_str(system);
+
+    if let Some(arr) = tools.as_array() {
+        if !arr.is_empty() {
+            p.push_str(
+                "\n\n# Tools\n\n\
+                 You may call one or more functions to assist with the user query.\n\n\
+                 You are provided with function signatures within <tools></tools> XML tags:\n\
+                 <tools>\n",
+            );
+            for tool in arr {
+                // Anthropic uses `input_schema`; Qwen2.5 expects `parameters`.
+                let func = serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.get("name"),
+                        "description": tool.get("description"),
+                        "parameters": tool.get("input_schema"),
+                    }
+                });
+                p.push_str(&serde_json::to_string(&func).unwrap_or_default());
+                p.push('\n');
+            }
+            p.push_str(
+                "</tools>\n\n\
+                 For each function call return a JSON object within <tool_call></tool_call> tags:\n\
+                 <tool_call>\n\
+                 {\"name\": <function-name>, \"arguments\": <args-json>}\n\
+                 </tool_call>",
+            );
+        }
+    }
+    p.push_str("\n<|im_end|>\n");
+
+    let msgs = messages.as_array().ok_or("messages must be an array")?;
+    for msg in msgs {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        match role {
+            "user" => match msg.get("content") {
+                Some(serde_json::Value::String(s)) => {
+                    p.push_str("<|im_start|>user\n");
+                    p.push_str(s);
+                    p.push_str("\n<|im_end|>\n");
+                }
+                Some(serde_json::Value::Array(blocks)) => {
+                    let mut tool_results: Vec<&str> = vec![];
+                    let mut texts: Vec<&str> = vec![];
+                    for b in blocks {
+                        match b.get("type").and_then(|t| t.as_str()) {
+                            Some("tool_result") => {
+                                if let Some(c) = b.get("content").and_then(|c| c.as_str()) {
+                                    tool_results.push(c);
+                                }
+                            }
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                                    texts.push(t);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for tr in tool_results {
+                        p.push_str("<|im_start|>tool\n");
+                        p.push_str(tr);
+                        p.push_str("\n<|im_end|>\n");
+                    }
+                    if !texts.is_empty() {
+                        p.push_str("<|im_start|>user\n");
+                        p.push_str(&texts.join("\n"));
+                        p.push_str("\n<|im_end|>\n");
+                    }
+                }
+                _ => {}
+            },
+            "assistant" => {
+                p.push_str("<|im_start|>assistant\n");
+                match msg.get("content") {
+                    Some(serde_json::Value::String(s)) => p.push_str(s),
+                    Some(serde_json::Value::Array(blocks)) => {
+                        for b in blocks {
+                            match b.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => {
+                                    if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                                        p.push_str(t);
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let name = b
+                                        .get("name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("unknown");
+                                    let input = b
+                                        .get("input")
+                                        .cloned()
+                                        .unwrap_or(serde_json::json!({}));
+                                    p.push_str("\n<tool_call>\n");
+                                    p.push_str(&format!(
+                                        "{{\"name\": \"{name}\", \"arguments\": {}}}",
+                                        serde_json::to_string(&input).unwrap_or_default()
+                                    ));
+                                    p.push_str("\n</tool_call>");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                p.push_str("\n<|im_end|>\n");
+            }
+            _ => {}
+        }
+    }
+
+    p.push_str("<|im_start|>assistant\n");
+    Ok(p)
+}
+
+// ── Response parsing ──────────────────────────────────────────────────────────
+
+fn parse_to_anthropic_response(text: &str) -> Result<serde_json::Value, String> {
+    if let (Some(start), Some(end)) = (text.find("<tool_call>"), text.find("</tool_call>")) {
+        let json_str = text[start + "<tool_call>".len()..end].trim();
+        if let Ok(call) = serde_json::from_str::<serde_json::Value>(json_str) {
+            let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
+            let arguments = call
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            let pre = text[..start].trim();
+            let mut content: Vec<serde_json::Value> = vec![];
+            if !pre.is_empty() {
+                content.push(serde_json::json!({"type": "text", "text": pre}));
+            }
+            content.push(serde_json::json!({
+                "type": "tool_use",
+                "id": format!("tu_{:08x}", monotonic_ns()),
+                "name": name,
+                "input": arguments,
+            }));
+            return Ok(serde_json::json!({
+                "content": content,
+                "stop_reason": "tool_use",
+            }));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+    }))
+}
+
+// ── Utilities ─────────────────────────────────────────────────────────────────
+
+fn monotonic_ns() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1 << 30 {
+        format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
+    } else if n >= 1 << 20 {
+        format!("{} MB", n >> 20)
+    } else {
+        format!("{} KB", n >> 10)
+    }
+}

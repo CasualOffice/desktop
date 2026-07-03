@@ -185,6 +185,20 @@
             </div>
           </section>
 
+          <section class="settings-section" id="ai-models-section">
+            <h2>AI Models</h2>
+            <p class="muted settings-section-desc">
+              Download a model once and use AI features without an internet connection or API key.
+              The active model runs in a separate process — it cannot affect editing even if it crashes or hangs.
+            </p>
+            <div id="ai-system-bar" class="ai-system-bar" aria-live="polite">
+              <!-- populated by JS: shows GPU/CPU info and available RAM -->
+            </div>
+            <div id="ai-model-list" class="ai-model-list" aria-live="polite">
+              <!-- populated by JS -->
+            </div>
+          </section>
+
           <section class="settings-section">
             <h2>Behavior</h2>
             <div class="field">
