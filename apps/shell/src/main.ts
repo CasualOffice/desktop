@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check } from "@tauri-apps/plugin-updater";
@@ -2710,6 +2711,193 @@ window.addEventListener("message", async (event: MessageEvent) => {
     replyErr(err instanceof Error ? err.message : String(err));
   }
 });
+
+// =============================================================================
+// AI Models settings panel
+// =============================================================================
+
+interface ModelInfo {
+  id: string;
+  name: string;
+  description: string;
+  sizeBytes: number;
+  downloaded: boolean;
+  active: boolean;
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(0)} MB`;
+  return `${n} B`;
+}
+
+/** Download in progress: modelId → { downloaded, total } */
+const aiDownloadProgress = new Map<string, { downloaded: number; total: number }>();
+
+async function renderAiModels() {
+  const list = document.getElementById("ai-model-list");
+  if (!list) return;
+
+  let models: ModelInfo[];
+  try {
+    models = await invoke<ModelInfo[]>("ai_list_models");
+  } catch {
+    list.innerHTML = `<p class="muted">Could not load model list.</p>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  for (const m of models) {
+    const card = document.createElement("div");
+    card.className = `ai-model-card${m.active ? " active" : ""}`;
+    card.dataset.modelId = m.id;
+
+    const meta = document.createElement("div");
+    meta.className = "ai-model-card__meta";
+
+    const nameRow = document.createElement("div");
+    nameRow.className = "ai-model-card__name";
+    nameRow.textContent = m.name;
+    if (m.active) {
+      const badge = document.createElement("span");
+      badge.className = "ai-model-badge";
+      badge.textContent = "Active";
+      nameRow.appendChild(badge);
+    }
+
+    const desc = document.createElement("div");
+    desc.className = "ai-model-card__desc";
+    desc.textContent = m.description;
+
+    const size = document.createElement("div");
+    size.className = "ai-model-card__size";
+    size.textContent = formatBytes(m.sizeBytes);
+
+    meta.append(nameRow, desc, size);
+
+    const actions = document.createElement("div");
+    actions.className = "ai-model-card__actions";
+
+    const prog = aiDownloadProgress.get(m.id);
+
+    if (prog) {
+      // Download in progress
+      const wrap = document.createElement("div");
+      wrap.className = "ai-model-progress";
+      const bar = document.createElement("progress");
+      bar.max = prog.total;
+      bar.value = prog.downloaded;
+      const label = document.createElement("span");
+      label.className = "ai-model-progress__label";
+      const pct = prog.total > 0 ? Math.round((prog.downloaded / prog.total) * 100) : 0;
+      label.textContent = `${pct}%  ${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)}`;
+      wrap.append(bar, label);
+      actions.appendChild(wrap);
+    } else if (!m.downloaded) {
+      const btn = document.createElement("button");
+      btn.className = "secondary";
+      btn.textContent = "Download";
+      btn.addEventListener("click", () => startDownload(m.id));
+      actions.appendChild(btn);
+    } else {
+      if (!m.active) {
+        const activateBtn = document.createElement("button");
+        activateBtn.className = "secondary";
+        activateBtn.textContent = "Use this model";
+        activateBtn.addEventListener("click", () => activateModel(m.id));
+        actions.appendChild(activateBtn);
+      } else {
+        const deactivateBtn = document.createElement("button");
+        deactivateBtn.className = "link";
+        deactivateBtn.textContent = "Unload";
+        deactivateBtn.addEventListener("click", () => deactivateModel());
+        actions.appendChild(deactivateBtn);
+      }
+      const deleteBtn = document.createElement("button");
+      deleteBtn.className = "link";
+      deleteBtn.textContent = "Delete";
+      deleteBtn.setAttribute("aria-label", `Delete ${m.name}`);
+      deleteBtn.addEventListener("click", () => deleteModel(m.id, m.name));
+      actions.appendChild(deleteBtn);
+    }
+
+    card.append(meta, actions);
+    list.appendChild(card);
+  }
+}
+
+async function startDownload(modelId: string) {
+  aiDownloadProgress.set(modelId, { downloaded: 0, total: 1 });
+  await renderAiModels();
+  try {
+    await invoke("ai_download_model", { modelId });
+  } catch (err) {
+    aiDownloadProgress.delete(modelId);
+    toast(`Download failed: ${err}`, "error", 5000);
+    await renderAiModels();
+  }
+}
+
+async function activateModel(modelId: string) {
+  try {
+    await invoke("ai_load_model", { modelId });
+    toast("Model loaded — AI features now run offline.", "success");
+  } catch (err) {
+    toast(`Could not load model: ${err}`, "error", 5000);
+  }
+  await renderAiModels();
+}
+
+async function deactivateModel() {
+  await invoke("ai_unload_model");
+  await renderAiModels();
+}
+
+async function deleteModel(modelId: string, name: string) {
+  const ok = await confirmDialog({
+    title: `Delete ${name}?`,
+    body: "The model file will be removed from disk. You can download it again later.",
+    confirmLabel: "Delete",
+    cancelLabel: "Cancel",
+  });
+  if (!ok) return;
+  try {
+    await invoke("ai_delete_model", { modelId });
+  } catch (err) {
+    toast(`Delete failed: ${err}`, "error", 4000);
+  }
+  await renderAiModels();
+}
+
+// Wire up Tauri events for download progress/completion once.
+listen<{ modelId: string; downloadedBytes: number; totalBytes: number }>(
+  "ai:download-progress",
+  ({ payload }) => {
+    aiDownloadProgress.set(payload.modelId, {
+      downloaded: payload.downloadedBytes,
+      total: payload.totalBytes,
+    });
+    renderAiModels();
+  },
+).catch(() => {});
+
+listen<string>("ai:download-complete", ({ payload }) => {
+  aiDownloadProgress.delete(payload);
+  renderAiModels();
+}).catch(() => {});
+
+// Refresh the AI model list whenever the settings panel opens.
+const settingsPanel = document.getElementById("settings-panel");
+if (settingsPanel) {
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.attributeName === "hidden" && !settingsPanel.hidden) {
+        renderAiModels();
+      }
+    }
+  });
+  observer.observe(settingsPanel, { attributes: true });
+}
 
 boot().catch((err) => {
   console.error("boot failed", err);

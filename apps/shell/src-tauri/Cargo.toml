@@ -29,7 +29,12 @@ serde_json = "1"
 notify = "8"
 # HTTP client for the DocOps AI proxy command (routes LLM calls through
 # native HTTP so the API key never touches the webview's localStorage).
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+# Async stream utilities — used by the model-download progress pipeline.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Local LLM inference via llama.cpp (GGUF models, CPU/Metal/CUDA).
+# CPU-only by default; add features = ["metal"] on macOS or ["cuda"] for GPU.
+llama-cpp-2 = "0.1"
 
 # Native webview print-to-PDF on macOS via WKWebView.createPDF (selectable
 # text). Pinned to the objc2 versions Tauri 2.11 / wry 0.55 resolve, so the

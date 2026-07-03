@@ -1217,3 +1217,111 @@ kbd {
   line-height: 1.4;
   vertical-align: 1px;
 }
+
+/* =============================================================================
+ * AI Models settings
+ * ========================================================================== */
+.settings-section-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+
+.ai-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.ai-model-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.ai-model-card.active {
+  border-color: var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 6%, var(--bg));
+}
+
+.ai-model-card__meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-model-card__name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-model-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent, #2563eb);
+  color: #fff;
+  letter-spacing: 0.03em;
+}
+
+.ai-model-card__desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.ai-model-card__size {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.ai-model-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ai-model-progress {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 120px;
+}
+
+.ai-model-progress progress {
+  width: 120px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  border: none;
+}
+
+.ai-model-progress progress::-webkit-progress-bar {
+  background: var(--line);
+  border-radius: 2px;
+}
+
+.ai-model-progress progress::-webkit-progress-value {
+  background: var(--accent, #2563eb);
+  border-radius: 2px;
+  transition: width 0.15s;
+}
+
+.ai-model-progress__label {
+  font-size: 10px;
+  color: var(--muted);
+}
