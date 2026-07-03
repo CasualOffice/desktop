@@ -2716,6 +2716,14 @@ window.addEventListener("message", async (event: MessageEvent) => {
 // AI Models settings panel
 // =============================================================================
 
+interface SystemInfo {
+  totalRamBytes: number;
+  availableRamBytes: number;
+  hasMetal: boolean;
+  hasCuda: boolean;
+  acceleration: string;
+}
+
 interface ModelInfo {
   id: string;
   name: string;
@@ -2723,6 +2731,8 @@ interface ModelInfo {
   sizeBytes: number;
   downloaded: boolean;
   active: boolean;
+  compatible: boolean;
+  compatibilityNote: string | null;
 }
 
 function formatBytes(n: number): string {
@@ -2736,7 +2746,32 @@ const aiDownloadProgress = new Map<string, { downloaded: number; total: number }
 
 async function renderAiModels() {
   const list = document.getElementById("ai-model-list");
+  const sysBar = document.getElementById("ai-system-bar");
   if (!list) return;
+
+  // Show system capabilities at the top of the section.
+  if (sysBar) {
+    try {
+      const sys = await invoke<SystemInfo>("ai_system_info");
+      sysBar.innerHTML = "";
+      const bar = document.createElement("div");
+      bar.className = "ai-system-bar__row";
+
+      const accel = document.createElement("span");
+      accel.className = "ai-system-bar__chip" + (sys.hasMetal || sys.hasCuda ? " ai-system-bar__chip--gpu" : "");
+      accel.textContent = sys.acceleration;
+      bar.appendChild(accel);
+
+      const ram = document.createElement("span");
+      ram.className = "ai-system-bar__ram";
+      ram.textContent = `${formatBytes(sys.totalRamBytes)} RAM`;
+      bar.appendChild(ram);
+
+      sysBar.appendChild(bar);
+    } catch {
+      // Non-fatal — just hide the bar
+    }
+  }
 
   let models: ModelInfo[];
   try {
@@ -2749,7 +2784,7 @@ async function renderAiModels() {
   list.innerHTML = "";
   for (const m of models) {
     const card = document.createElement("div");
-    card.className = `ai-model-card${m.active ? " active" : ""}`;
+    card.className = `ai-model-card${m.active ? " active" : ""}${!m.compatible ? " incompatible" : ""}`;
     card.dataset.modelId = m.id;
 
     const meta = document.createElement("div");
@@ -2773,7 +2808,14 @@ async function renderAiModels() {
     size.className = "ai-model-card__size";
     size.textContent = formatBytes(m.sizeBytes);
 
-    meta.append(nameRow, desc, size);
+    if (m.compatibilityNote) {
+      const note = document.createElement("div");
+      note.className = `ai-model-card__compat${!m.compatible ? " ai-model-card__compat--warn" : ""}`;
+      note.textContent = m.compatibilityNote;
+      meta.append(nameRow, desc, size, note);
+    } else {
+      meta.append(nameRow, desc, size);
+    }
 
     const actions = document.createElement("div");
     actions.className = "ai-model-card__actions";
@@ -2781,7 +2823,6 @@ async function renderAiModels() {
     const prog = aiDownloadProgress.get(m.id);
 
     if (prog) {
-      // Download in progress
       const wrap = document.createElement("div");
       wrap.className = "ai-model-progress";
       const bar = document.createElement("progress");
@@ -2797,6 +2838,8 @@ async function renderAiModels() {
       const btn = document.createElement("button");
       btn.className = "secondary";
       btn.textContent = "Download";
+      btn.disabled = !m.compatible;
+      btn.title = m.compatible ? "" : (m.compatibilityNote ?? "Not compatible with this system");
       btn.addEventListener("click", () => startDownload(m.id));
       actions.appendChild(btn);
     } else {
@@ -2884,6 +2927,14 @@ listen<{ modelId: string; downloadedBytes: number; totalBytes: number }>(
 listen<string>("ai:download-complete", ({ payload }) => {
   aiDownloadProgress.delete(payload);
   renderAiModels();
+}).catch(() => {});
+
+// Streaming inference events — the launcher doesn't show a chat UI but
+// forwards these for any embedded webview that does (docs / sheets editors
+// subscribe to the same broadcast from their own @tauri-apps/api/event listener).
+// Log unhandled errors so they surface during development.
+listen<{ id: string; message: string }>("ai:stream-error", ({ payload }) => {
+  console.warn("[ai] inference error", payload.id, payload.message);
 }).catch(() => {});
 
 // Refresh the AI model list whenever the settings panel opens.

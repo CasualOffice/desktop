@@ -9,6 +9,12 @@ edition = "2021"
 name = "deskapp_shell_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# Sidecar inference worker — compiled alongside the main app, runs in a
+# separate OS process so a crash or hang in llama.cpp cannot affect the editor.
+[[bin]]
+name = "ai-worker"
+path = "src/bin/ai_worker.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -32,14 +38,21 @@ notify = "8"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 # Async stream utilities — used by the model-download progress pipeline.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# Local LLM inference via llama.cpp (GGUF models, CPU/Metal/CUDA).
-# CPU-only by default; add features = ["metal"] on macOS or ["cuda"] for GPU.
+# Local LLM inference via llama.cpp (GGUF models).
+# The base entry is CPU-only; the macOS target section below adds Metal.
 llama-cpp-2 = "0.1"
+# System memory detection — used to surface per-model RAM compatibility.
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
-# Native webview print-to-PDF on macOS via WKWebView.createPDF (selectable
-# text). Pinned to the objc2 versions Tauri 2.11 / wry 0.55 resolve, so the
-# `with_webview().inner()` WKWebView pointer lines up.
+# macOS: Metal GPU for llama.cpp + WebKit PDF printing.
+# Metal — compile llama.cpp with Metal so the ai-worker binary routes all tensor
+# ops through the Apple GPU automatically.  On M-series chips (unified memory)
+# no VRAM upload occurs; the GPU simply accesses the same physical RAM.
+# The feature merges with the base `llama-cpp-2 = "0.1"` entry above.
 [target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "0.1", features = ["metal"] }
+# WebKit PDF — native WKWebView.createPDF (selectable text). Pinned to the
+# objc2 versions Tauri 2.11 / wry 0.55 resolve so `with_webview().inner()` works.
 objc2 = "0.6"
 objc2-web-kit = { version = "0.3.2", features = ["WKWebView", "WKPDFConfiguration", "block2"] }
 objc2-foundation = { version = "0.3", features = ["NSData", "NSError"] }
@@ -59,3 +72,8 @@ windows = { version = "0.61", features = ["Win32_Foundation"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# Pass --features metal when building on macOS to enable GPU via Metal.
+# The macOS target-section dep above enables this automatically at compile time.
+metal = ["llama-cpp-2/metal"]
+# Pass --features cuda to enable NVIDIA GPU inference.
+cuda = ["llama-cpp-2/cuda"]

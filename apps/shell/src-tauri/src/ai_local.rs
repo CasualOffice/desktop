@@ -12,82 +12,91 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Offline AI: download, manage, and run local GGUF models via llama-cpp-2.
+//! Offline AI — process manager, system detection, and Tauri command surface.
 //!
-//! One model is loaded at a time.  Inference runs on a blocking thread so it
-//! never stalls the Tauri async runtime.  `docops_llm_call` in lib.rs checks
-//! `AiLocalState` first; if a model is loaded it calls `run_local_infer`
-//! instead of the remote HTTP path.
+//! Inference runs in a separate `ai-worker` OS process (see `src/bin/ai_worker.rs`).
+//! This module starts/stops that process, forwards requests to it, and streams
+//! tokens back to the frontend via Tauri events.
 //!
-//! All models are Qwen2.5-Instruct GGUF (Q4_K_M) from bartowski on HuggingFace.
-//! Prompt format and tool-call syntax follow the Qwen2.5 chatml convention
-//! so the existing Anthropic-format DocOps transport works unchanged.
+//! Process isolation means:
+//!   - An llama.cpp crash or OOM in the worker never affects the main app.
+//!   - The OS can kill an overloaded worker; the editor keeps working.
+//!   - The worker can be restarted without reloading any open document.
+//!
+//! Streaming: each token is emitted as `ai:stream-token { id, text }` immediately
+//! as the worker sends it.  The final `docops_llm_call` return value is the
+//! complete assembled response in Anthropic format — backward-compatible with
+//! the existing `DesktopTransport`.
+//!
+//! GPU: on macOS, when this crate is compiled with `features = ["metal"]`
+//! (automatic via the `[target.'cfg(target_os = "macos")'.dependencies]` entry in
+//! `Cargo.toml`), `ai-worker` is also compiled with Metal and llama.cpp uses the
+//! GPU automatically.  Apple Silicon's unified memory means no upload overhead.
 
-use std::io::Write as IoWrite;
-use std::num::NonZeroU32;
+use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use serde::Serialize;
+use sysinfo::System;
 use tauri::{AppHandle, Emitter, Manager};
 
-use llama_cpp_2::{
-    context::params::LlamaContextParams,
-    llama_backend::LlamaBackend,
-    llama_batch::LlamaBatch,
-    model::{params::LlamaModelParams, AddBos, LlamaModel},
-    sampling::LlamaSampler,
-};
+// ── System detection ────────────────────────────────────────────────────────
 
-// ── Backend singleton ──────────────────────────────────────────────────────
+/// True when the ai-worker binary was compiled with Metal support (macOS only).
+/// Determined at compile time via the crate feature — no runtime probe needed.
+const HAS_METAL: bool = cfg!(feature = "metal");
 
-static LLAMA_BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
+/// True when compiled with CUDA support.
+const HAS_CUDA: bool = cfg!(feature = "cuda");
 
-fn llama_backend() -> Result<&'static LlamaBackend, String> {
-    if let Some(b) = LLAMA_BACKEND.get() {
-        return Ok(b);
-    }
-    let backend = LlamaBackend::init().map_err(|e| format!("llama backend init: {e}"))?;
-    // Ignore the error if another thread won the race — get() below returns Some.
-    let _ = LLAMA_BACKEND.set(backend);
-    LLAMA_BACKEND
-        .get()
-        .ok_or_else(|| "backend not initialized".to_string())
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    pub total_ram_bytes: u64,
+    pub available_ram_bytes: u64,
+    pub has_metal: bool,
+    pub has_cuda: bool,
+    /// Human-readable acceleration note shown in the UI.
+    pub acceleration: String,
 }
 
-// ── Loaded model state (Tauri managed state) ───────────────────────────────
+fn detect_system() -> SystemInfo {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    let available = sys.available_memory();
 
-pub struct LoadedModel {
-    pub id: String,
-    model: LlamaModel,
-}
+    let acceleration = if HAS_METAL {
+        "Apple GPU (Metal) — fast".to_string()
+    } else if HAS_CUDA {
+        "NVIDIA GPU (CUDA) — fast".to_string()
+    } else {
+        "CPU only — responses may be slow on large models".to_string()
+    };
 
-// LlamaModel wraps a C pointer to a read-only llama_model that llama.cpp
-// guarantees is thread-safe for concurrent inference after loading.
-unsafe impl Send for LoadedModel {}
-unsafe impl Sync for LoadedModel {}
-
-pub struct AiLocalState {
-    pub loaded: Arc<Mutex<Option<LoadedModel>>>,
-}
-
-impl AiLocalState {
-    pub fn new() -> Self {
-        Self {
-            loaded: Arc::new(Mutex::new(None)),
-        }
+    SystemInfo {
+        total_ram_bytes: total,
+        available_ram_bytes: available,
+        has_metal: HAS_METAL,
+        has_cuda: HAS_CUDA,
+        acceleration,
     }
 }
 
-// ── Model catalog ──────────────────────────────────────────────────────────
+// ── Model catalog ────────────────────────────────────────────────────────────
 
 struct CatalogEntry {
     id: &'static str,
     name: &'static str,
     description: &'static str,
     size_bytes: u64,
+    /// Minimum system RAM needed on CPU.  On Metal/CUDA the GPU handles
+    /// memory separately so this threshold is not enforced.
+    min_ram_bytes: u64,
     filename: &'static str,
     url: &'static str,
 }
@@ -96,30 +105,33 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen2.5-0.5b-q4",
         name: "Qwen 2.5 Mini (0.5B)",
-        description: "Fastest. Works on any hardware. Good for simple queries.",
+        description: "Fastest. Good for simple queries and low-RAM devices.",
         size_bytes: 397_000_000,
+        min_ram_bytes: 2 * 1024 * 1024 * 1024,  // 2 GB
         filename: "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
         url: "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
     },
     CatalogEntry {
         id: "qwen2.5-1.5b-q4",
         name: "Qwen 2.5 Small (1.5B)",
-        description: "Recommended. Good balance of speed and quality.",
+        description: "Recommended. Good quality for most document and sheet tasks.",
         size_bytes: 986_000_000,
+        min_ram_bytes: 4 * 1024 * 1024 * 1024,  // 4 GB
         filename: "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
         url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
     },
     CatalogEntry {
         id: "qwen2.5-3b-q4",
         name: "Qwen 2.5 Medium (3B)",
-        description: "Higher quality. Needs ~4 GB RAM. Better at complex tasks.",
+        description: "Higher quality. Better at multi-step tasks. Needs ~4 GB RAM.",
         size_bytes: 1_930_000_000,
+        min_ram_bytes: 6 * 1024 * 1024 * 1024,  // 6 GB
         filename: "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
         url: "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
     },
 ];
 
-// ── Path helpers ───────────────────────────────────────────────────────────
+// ── Path helpers ─────────────────────────────────────────────────────────────
 
 fn models_dir(app: &AppHandle) -> PathBuf {
     app.path()
@@ -128,7 +140,152 @@ fn models_dir(app: &AppHandle) -> PathBuf {
         .join("ai_models")
 }
 
-// ── Serialisable types returned to the frontend ───────────────────────────
+/// Locate the `ai-worker` sidecar binary.
+///
+/// In development (`cargo tauri dev`): next to the main executable in
+/// `target/debug/`.  In a production app bundle: Tauri places external
+/// binaries in the same directory as the main executable.
+fn worker_bin_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dir = exe.parent().ok_or("executable has no parent directory")?;
+
+    let name = if cfg!(windows) { "ai-worker.exe" } else { "ai-worker" };
+
+    // Primary: same directory as the app binary (works for dev + bundle)
+    let candidate = dir.join(name);
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+
+    // macOS app bundle: binary is in Contents/MacOS/, also check Contents/Resources/
+    #[cfg(target_os = "macos")]
+    if let Some(resources) = dir.parent().map(|p| p.join("Resources").join(name)) {
+        if resources.exists() {
+            return Ok(resources);
+        }
+    }
+
+    Err(format!(
+        "ai-worker not found in {} — run `cargo build` first",
+        dir.display()
+    ))
+}
+
+// ── Worker process state ──────────────────────────────────────────────────────
+
+/// A line parsed from the worker's stdout.
+enum WorkerLine {
+    Token { id: String, text: String },
+    Done { id: String },
+    Error { id: String, message: String },
+}
+
+/// Handle to the long-lived worker process.
+///
+/// The worker stays alive between inference requests (model loaded once).
+/// One request runs at a time — the caller holds the `AiLocalState` mutex
+/// for the duration of each inference so requests queue naturally.
+pub struct AiWorkerHandle {
+    pub model_id: String,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    /// Background thread sends parsed lines from worker stdout.
+    line_rx: mpsc::Receiver<WorkerLine>,
+    /// Kept to ensure the thread lives as long as the handle.
+    _reader: thread::JoinHandle<()>,
+}
+
+pub struct AiLocalState {
+    pub worker: Arc<Mutex<Option<AiWorkerHandle>>>,
+}
+
+impl AiLocalState {
+    pub fn new() -> Self {
+        Self {
+            worker: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Spawn the worker process and start the background stdout reader.
+fn start_worker(model_path: &PathBuf) -> Result<AiWorkerHandle, String> {
+    let bin = worker_bin_path()?;
+    if !bin.exists() {
+        return Err(format!("ai-worker binary not found at {}", bin.display()));
+    }
+
+    let mut child = std::process::Command::new(&bin)
+        .arg(model_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit()) // worker logs go to main process stderr
+        .spawn()
+        .map_err(|e| format!("spawn ai-worker: {e}"))?;
+
+    let stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+
+    let (tx, rx) = mpsc::channel::<WorkerLine>();
+    let reader = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) if !l.trim().is_empty() => l,
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let id = v["id"].as_str().unwrap_or("").to_string();
+                match v["t"].as_str() {
+                    Some("tok") => {
+                        let text = v["v"].as_str().unwrap_or("").to_string();
+                        if tx.send(WorkerLine::Token { id, text }).is_err() {
+                            break;
+                        }
+                    }
+                    Some("done") => {
+                        if tx.send(WorkerLine::Done { id }).is_err() {
+                            break;
+                        }
+                    }
+                    Some("err") => {
+                        let message = v["v"].as_str().unwrap_or("unknown error").to_string();
+                        if tx.send(WorkerLine::Error { id, message }).is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Sending to a closed receiver is fine; the reader exits silently.
+    });
+
+    // Give the worker a moment to load the model before declaring ready.
+    // The caller (`ai_load_model`) waits for the "ready" signal by trying
+    // a no-op inference.  For now we just let it proceed — the model load
+    // time is absorbed into the first real request.
+
+    Ok(AiWorkerHandle {
+        model_id: String::new(), // filled by caller
+        child,
+        stdin,
+        line_rx: rx,
+        _reader: reader,
+    })
+}
+
+// ── Download progress event payload ──────────────────────────────────────────
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    model_id: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+}
+
+// ── Serialisable types returned to the frontend ───────────────────────────────
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,17 +296,18 @@ pub struct ModelInfo {
     pub size_bytes: u64,
     pub downloaded: bool,
     pub active: bool,
+    /// False when the system lacks the RAM to run this model without a GPU.
+    pub compatible: bool,
+    /// Human-readable note when `compatible` is false, or a performance tip.
+    pub compatibility_note: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DownloadProgress {
-    model_id: String,
-    downloaded_bytes: u64,
-    total_bytes: u64,
-}
+// ── Tauri commands ────────────────────────────────────────────────────────────
 
-// ── Tauri commands ─────────────────────────────────────────────────────────
+#[tauri::command]
+pub fn ai_system_info() -> SystemInfo {
+    detect_system()
+}
 
 #[tauri::command]
 pub async fn ai_list_models(
@@ -157,22 +315,42 @@ pub async fn ai_list_models(
     state: tauri::State<'_, AiLocalState>,
 ) -> Result<Vec<ModelInfo>, String> {
     let dir = models_dir(&app);
+    let sys = detect_system();
     let active_id = state
-        .loaded
+        .worker
         .lock()
         .unwrap()
         .as_ref()
-        .map(|m| m.id.clone());
+        .map(|w| w.model_id.clone());
+
+    let has_gpu = sys.has_metal || sys.has_cuda;
 
     Ok(CATALOG
         .iter()
-        .map(|e| ModelInfo {
-            id: e.id.to_string(),
-            name: e.name.to_string(),
-            description: e.description.to_string(),
-            size_bytes: e.size_bytes,
-            downloaded: dir.join(e.filename).exists(),
-            active: active_id.as_deref() == Some(e.id),
+        .map(|e| {
+            let compatible = has_gpu || sys.total_ram_bytes >= e.min_ram_bytes;
+            let compatibility_note = if !compatible {
+                Some(format!(
+                    "Needs {} RAM on CPU (you have {})",
+                    fmt_bytes(e.min_ram_bytes),
+                    fmt_bytes(sys.total_ram_bytes)
+                ))
+            } else if !has_gpu {
+                Some("CPU only — responses will be slow".to_string())
+            } else {
+                None
+            };
+
+            ModelInfo {
+                id: e.id.to_string(),
+                name: e.name.to_string(),
+                description: e.description.to_string(),
+                size_bytes: e.size_bytes,
+                downloaded: dir.join(e.filename).exists(),
+                active: active_id.as_deref() == Some(e.id),
+                compatible,
+                compatibility_note,
+            }
         })
         .collect())
 }
@@ -194,7 +372,7 @@ pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), S
         .get(entry.url)
         .send()
         .await
-        .map_err(|e| format!("download request: {e}"))?;
+        .map_err(|e| format!("request: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("server returned {}", resp.status()));
@@ -203,11 +381,11 @@ pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), S
     let total_bytes = resp.content_length().unwrap_or(entry.size_bytes);
     let mut downloaded_bytes: u64 = 0;
 
-    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create file: {e}"))?;
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create: {e}"))?;
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("stream error: {e}"))?;
+        let bytes = chunk.map_err(|e| format!("stream: {e}"))?;
         file.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
         downloaded_bytes += bytes.len() as u64;
         let _ = app.emit(
@@ -232,12 +410,8 @@ pub async fn ai_delete_model(
     model_id: String,
     state: tauri::State<'_, AiLocalState>,
 ) -> Result<(), String> {
-    {
-        let mut guard = state.loaded.lock().unwrap();
-        if guard.as_ref().map(|m| m.id.as_str()) == Some(&*model_id) {
-            *guard = None;
-        }
-    }
+    // Unload first if this model is active.
+    kill_worker_if_id(&state.worker, &model_id);
 
     let entry = CATALOG
         .iter()
@@ -267,69 +441,159 @@ pub async fn ai_load_model(
         return Err(format!("model not downloaded: {}", entry.filename));
     }
 
-    let state_arc = state.loaded.clone();
-    let mid = model_id.clone();
+    // Kill any currently running worker before loading a new one.
+    kill_worker_any(&state.worker);
 
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let backend = llama_backend()?;
-        let params = LlamaModelParams::default();
-        let model = LlamaModel::load_from_file(backend, &path, &params)
-            .map_err(|e| format!("load model: {e}"))?;
-        let mut guard = state_arc.lock().unwrap();
-        *guard = Some(LoadedModel { id: mid, model });
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("spawn: {e}"))??;
+    let mut handle = tauri::async_runtime::spawn_blocking(move || start_worker(&path))
+        .await
+        .map_err(|e| format!("spawn: {e}"))??;
 
+    handle.model_id = model_id;
+
+    *state.worker.lock().unwrap() = Some(handle);
     Ok(())
 }
 
 #[tauri::command]
 pub fn ai_unload_model(state: tauri::State<'_, AiLocalState>) {
-    *state.loaded.lock().unwrap() = None;
+    kill_worker_any(&state.worker);
 }
 
 #[tauri::command]
 pub fn ai_get_active_model(state: tauri::State<'_, AiLocalState>) -> Option<String> {
-    state.loaded.lock().unwrap().as_ref().map(|m| m.id.clone())
+    state
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|w| w.model_id.clone())
 }
 
 #[tauri::command]
 pub async fn ai_local_infer(
+    app: AppHandle,
     messages: serde_json::Value,
     tools: serde_json::Value,
     system: String,
     max_tokens: u32,
     state: tauri::State<'_, AiLocalState>,
 ) -> Result<serde_json::Value, String> {
-    run_local_infer(state.loaded.clone(), messages, tools, system, max_tokens).await
+    run_local_infer(state.worker.clone(), app, messages, tools, system, max_tokens).await
 }
 
-// ── Core inference (also called from docops_llm_call in lib.rs) ───────────
+// ── Core inference (also called from docops_llm_call in lib.rs) ───────────────
 
 pub async fn run_local_infer(
-    state_arc: Arc<Mutex<Option<LoadedModel>>>,
+    worker_arc: Arc<Mutex<Option<AiWorkerHandle>>>,
+    app: AppHandle,
     messages: serde_json::Value,
     tools: serde_json::Value,
     system: String,
     max_tokens: u32,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = state_arc.lock().unwrap();
-        let loaded = guard.as_ref().ok_or("no local model loaded")?;
+        let mut guard = worker_arc.lock().unwrap();
+        let handle = guard.as_mut().ok_or("no local model loaded")?;
+
+        let req_id = format!("r{:08x}", monotonic_ns());
         let prompt = build_qwen_prompt(&system, &messages, &tools)?;
-        let raw = run_inference_blocking(&loaded.model, &prompt, max_tokens)?;
-        parse_to_anthropic_response(&raw)
+
+        // Write the request to the worker's stdin.
+        let req_json = serde_json::json!({
+            "id": req_id,
+            "prompt": prompt,
+            "maxTokens": max_tokens,
+        });
+        writeln!(handle.stdin, "{}", req_json).map_err(|e| format!("write request: {e}"))?;
+
+        // Per-token timeout: if no new output arrives within this window the
+        // worker is considered hung and is killed.
+        let token_timeout = Duration::from_secs(60);
+        let mut assembled = String::new();
+        let mut tool_call_buf = String::new();
+
+        loop {
+            match handle.line_rx.recv_timeout(token_timeout) {
+                Ok(WorkerLine::Token { id, text }) if id == req_id => {
+                    assembled.push_str(&text);
+                    tool_call_buf.push_str(&text);
+                    // Emit streaming event so the frontend can render tokens live.
+                    let _ = app.emit(
+                        "ai:stream-token",
+                        serde_json::json!({"id": req_id, "text": text}),
+                    );
+                }
+                Ok(WorkerLine::Done { id }) if id == req_id => {
+                    break;
+                }
+                Ok(WorkerLine::Error { id, message }) if id == req_id => {
+                    return Err(message);
+                }
+                Ok(_) => {
+                    // Event from a previous/stale request — discard.
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Worker hasn't produced a token in 60 s — kill it.
+                    handle.child.kill().ok();
+                    *guard = None;
+                    let _ = app.emit(
+                        "ai:stream-error",
+                        serde_json::json!({"id": req_id, "message": "inference timed out"}),
+                    );
+                    return Err("inference timed out (60 s per token)".to_string());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Worker process exited unexpectedly.
+                    *guard = None;
+                    let _ = app.emit(
+                        "ai:stream-error",
+                        serde_json::json!({"id": req_id, "message": "worker process exited"}),
+                    );
+                    return Err("worker process exited unexpectedly".to_string());
+                }
+            }
+        }
+
+        let _ = app.emit("ai:stream-done", serde_json::json!({"id": req_id}));
+
+        // Clean up stop sequences from the assembled output.
+        let text = assembled
+            .find("<|im_end|>")
+            .map(|p| &assembled[..p])
+            .unwrap_or(&assembled)
+            .trim()
+            .to_string();
+
+        parse_to_anthropic_response(&text)
     })
     .await
     .map_err(|e| format!("spawn: {e}"))?
 }
 
-// ── Prompt building ────────────────────────────────────────────────────────
+// ── Worker lifecycle helpers ──────────────────────────────────────────────────
 
-/// Converts Anthropic-format messages + tools to a Qwen2.5 chatml prompt.
-fn build_qwen_prompt(
+fn kill_worker_if_id(arc: &Arc<Mutex<Option<AiWorkerHandle>>>, id: &str) {
+    let mut guard = arc.lock().unwrap();
+    if guard.as_ref().map(|w| w.model_id.as_str()) == Some(id) {
+        if let Some(ref mut w) = *guard {
+            w.child.kill().ok();
+        }
+        *guard = None;
+    }
+}
+
+fn kill_worker_any(arc: &Arc<Mutex<Option<AiWorkerHandle>>>) {
+    let mut guard = arc.lock().unwrap();
+    if let Some(ref mut w) = *guard {
+        w.child.kill().ok();
+    }
+    *guard = None;
+}
+
+// ── Prompt building ───────────────────────────────────────────────────────────
+
+/// Converts Anthropic-format messages + tools to a Qwen2.5 chatml prompt string.
+pub fn build_qwen_prompt(
     system: &str,
     messages: &serde_json::Value,
     tools: &serde_json::Value,
@@ -348,7 +612,7 @@ fn build_qwen_prompt(
                  <tools>\n",
             );
             for tool in arr {
-                // Anthropic uses `input_schema`; remap to `parameters` for Qwen2.5.
+                // Anthropic uses `input_schema`; Qwen2.5 expects `parameters`.
                 let func = serde_json::json!({
                     "type": "function",
                     "function": {
@@ -374,10 +638,8 @@ fn build_qwen_prompt(
     let msgs = messages.as_array().ok_or("messages must be an array")?;
     for msg in msgs {
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-        let content = msg.get("content");
-
         match role {
-            "user" => match content {
+            "user" => match msg.get("content") {
                 Some(serde_json::Value::String(s)) => {
                     p.push_str("<|im_start|>user\n");
                     p.push_str(s);
@@ -416,7 +678,7 @@ fn build_qwen_prompt(
             },
             "assistant" => {
                 p.push_str("<|im_start|>assistant\n");
-                match content {
+                match msg.get("content") {
                     Some(serde_json::Value::String(s)) => p.push_str(s),
                     Some(serde_json::Value::Array(blocks)) => {
                         for b in blocks {
@@ -431,8 +693,10 @@ fn build_qwen_prompt(
                                         .get("name")
                                         .and_then(|n| n.as_str())
                                         .unwrap_or("unknown");
-                                    let input =
-                                        b.get("input").cloned().unwrap_or(serde_json::json!({}));
+                                    let input = b
+                                        .get("input")
+                                        .cloned()
+                                        .unwrap_or(serde_json::json!({}));
                                     p.push_str("\n<tool_call>\n");
                                     p.push_str(&format!(
                                         "{{\"name\": \"{name}\", \"arguments\": {}}}",
@@ -456,86 +720,17 @@ fn build_qwen_prompt(
     Ok(p)
 }
 
-// ── Inference loop ─────────────────────────────────────────────────────────
-
-fn run_inference_blocking(
-    model: &LlamaModel,
-    prompt: &str,
-    max_new_tokens: u32,
-) -> Result<String, String> {
-    let backend = llama_backend()?;
-
-    let ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(4096));
-    let mut ctx = model
-        .new_context(backend, ctx_params)
-        .map_err(|e| format!("context: {e}"))?;
-
-    let tokens = model
-        .str_to_token(prompt, AddBos::Always)
-        .map_err(|e| format!("tokenize: {e}"))?;
-
-    if tokens.is_empty() {
-        return Ok(String::new());
-    }
-
-    let n_prompt = tokens.len();
-    let mut batch = LlamaBatch::new(n_prompt.max(512), 1);
-    for (i, &tok) in tokens.iter().enumerate() {
-        batch
-            .add(tok, i as i32, &[0], i == n_prompt - 1)
-            .map_err(|e| format!("batch add: {e}"))?;
-    }
-    ctx.decode(&mut batch)
-        .map_err(|e| format!("prefill: {e}"))?;
-
-    // Near-greedy sampling — temp≈0 produces deterministic JSON tool calls.
-    let mut sampler =
-        LlamaSampler::chain([LlamaSampler::temp(0.05), LlamaSampler::greedy()], false);
-
-    let mut output = String::with_capacity(512);
-    let mut n_cur = n_prompt;
-
-    for _ in 0..max_new_tokens {
-        let tok = sampler.sample(&ctx, batch.n_tokens() as i32 - 1);
-        sampler.accept(tok);
-
-        if model.is_eog_token(tok) {
-            break;
-        }
-
-        let bytes = model
-            .token_to_piece_bytes(tok, 8, false, None)
-            .map_err(|e| format!("token_to_piece: {e}"))?;
-        output.push_str(&String::from_utf8_lossy(&bytes));
-
-        if output.contains("</tool_call>") {
-            break;
-        }
-        if let Some(pos) = output.find("<|im_end|>") {
-            output.truncate(pos);
-            break;
-        }
-
-        batch.clear();
-        batch
-            .add(tok, n_cur as i32, &[0], true)
-            .map_err(|e| format!("batch add loop: {e}"))?;
-        n_cur += 1;
-        ctx.decode(&mut batch)
-            .map_err(|e| format!("decode: {e}"))?;
-    }
-
-    Ok(output.trim().to_string())
-}
-
-// ── Response parsing ───────────────────────────────────────────────────────
+// ── Response parsing ──────────────────────────────────────────────────────────
 
 fn parse_to_anthropic_response(text: &str) -> Result<serde_json::Value, String> {
     if let (Some(start), Some(end)) = (text.find("<tool_call>"), text.find("</tool_call>")) {
         let json_str = text[start + "<tool_call>".len()..end].trim();
         if let Ok(call) = serde_json::from_str::<serde_json::Value>(json_str) {
             let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
-            let arguments = call.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+            let arguments = call
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
             let pre = text[..start].trim();
             let mut content: Vec<serde_json::Value> = vec![];
             if !pre.is_empty() {
@@ -543,7 +738,7 @@ fn parse_to_anthropic_response(text: &str) -> Result<serde_json::Value, String> 
             }
             content.push(serde_json::json!({
                 "type": "tool_use",
-                "id": format!("tu_{}", monotonic_id()),
+                "id": format!("tu_{:08x}", monotonic_ns()),
                 "name": name,
                 "input": arguments,
             }));
@@ -560,10 +755,21 @@ fn parse_to_anthropic_response(text: &str) -> Result<serde_json::Value, String> 
     }))
 }
 
-fn monotonic_id() -> String {
-    let ns = SystemTime::now()
+// ── Utilities ─────────────────────────────────────────────────────────────────
+
+fn monotonic_ns() -> u32 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .subsec_nanos();
-    format!("{ns:08x}")
+        .subsec_nanos()
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1 << 30 {
+        format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
+    } else if n >= 1 << 20 {
+        format!("{} MB", n >> 20)
+    } else {
+        format!("{} KB", n >> 10)
+    }
 }

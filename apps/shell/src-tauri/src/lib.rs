@@ -1882,13 +1882,16 @@ struct DocopsLlmArgs {
 ///    Ollama, llama.cpp) via the LLM_* env vars.
 #[tauri::command]
 async fn docops_llm_call(
+    app: AppHandle,
     args: DocopsLlmArgs,
     ai_state: tauri::State<'_, ai_local::AiLocalState>,
 ) -> Result<serde_json::Value, String> {
-    // If a local GGUF model is loaded, use it and skip the HTTP path.
-    if ai_state.loaded.lock().unwrap().is_some() {
+    // If a local model worker is running, route through it.
+    // Streaming tokens are emitted as ai:stream-token events while this awaits.
+    if ai_state.worker.lock().unwrap().is_some() {
         return ai_local::run_local_infer(
-            ai_state.loaded.clone(),
+            ai_state.worker.clone(),
+            app,
             args.messages,
             args.tools,
             args.system,
@@ -2086,6 +2089,7 @@ pub fn run() {
             casual_store_get,
             casual_store_set,
             docops_llm_call,
+            ai_local::ai_system_info,
             ai_local::ai_list_models,
             ai_local::ai_download_model,
             ai_local::ai_delete_model,
