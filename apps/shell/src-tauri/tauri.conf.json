@@ -105,6 +105,13 @@
         "description": "Pipe-separated values",
         "mimeType": "text/plain",
         "role": "Editor"
+      },
+      {
+        "ext": ["pdf"],
+        "name": "PDF Document",
+        "description": "Portable Document Format",
+        "mimeType": "application/pdf",
+        "role": "Editor"
       }
     ],
     "linux": {

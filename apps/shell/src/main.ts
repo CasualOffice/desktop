@@ -23,7 +23,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 // Types
 // =============================================================================
 
-type DocKind = "docx" | "sheets";
+type DocKind = "docx" | "sheets" | "pdf";
 
 interface RecentFile {
   path: string;
@@ -140,6 +140,9 @@ function kindFromPath(path: string): DocKind | null {
     lower.endsWith(".psv")
   ) {
     return "sheets";
+  }
+  if (lower.endsWith(".pdf")) {
+    return "pdf";
   }
   return null;
 }
@@ -770,6 +773,17 @@ function fileIconSvg(kind: DocKind): string {
   <rect x="6" y="42" width="24" height="2.5" rx="1" fill="#2563eb44"/>
 </svg>`;
   }
+  if (kind === "pdf") {
+    return `
+<svg class="file-icon" viewBox="0 0 40 52" aria-hidden="true">
+  <rect x="0.5" y="0.5" width="39" height="51" rx="3" ry="3" fill="#fff" stroke="#c4321733"/>
+  <rect x="0.5" y="0.5" width="39" height="10" rx="3" ry="3" fill="#c43217"/>
+  <rect x="6" y="18" width="28" height="2.5" rx="1" fill="#c4321755"/>
+  <rect x="6" y="24" width="22" height="2.5" rx="1" fill="#c4321744"/>
+  <rect x="6" y="30" width="26" height="2.5" rx="1" fill="#c4321744"/>
+  <rect x="6" y="38" width="12" height="8" rx="1.5" fill="#c4321722" stroke="#c4321755" stroke-width="0.8"/>
+</svg>`;
+  }
   return `
 <svg class="file-icon" viewBox="0 0 40 52" aria-hidden="true">
   <rect x="0.5" y="0.5" width="39" height="51" rx="3" ry="3" fill="#fff" stroke="#1e7a4f33"/>
@@ -803,8 +817,9 @@ function typeLabelFor(path: string, kind: DocKind): string {
     tsv: "TSV",
     tab: "TSV",
     psv: "PSV",
+    pdf: "PDF",
   };
-  return byExt[ext] ?? (kind === "docx" ? "Document" : "Spreadsheet");
+  return byExt[ext] ?? (kind === "docx" ? "Document" : kind === "pdf" ? "PDF" : "Spreadsheet");
 }
 
 async function refreshRecents() {
@@ -1204,12 +1219,14 @@ function bindHomePanel() {
             "tsv",
             "tab",
             "psv",
+            "pdf",
           ],
         },
         { name: "Word document", extensions: ["docx", "odt"] },
         { name: "Text", extensions: ["txt", "md", "markdown"] },
         { name: "Spreadsheet", extensions: ["xlsx", "xlsm", "ods"] },
         { name: "Delimited", extensions: ["csv", "tsv", "tab", "psv"] },
+        { name: "PDF", extensions: ["pdf"] },
       ],
     });
     if (!selected || typeof selected !== "string") return;
@@ -2650,10 +2667,7 @@ window.addEventListener("message", async (event: MessageEvent) => {
           () => null
         )) as string | null;
         if (path) {
-          const ext = path.split(".").pop()?.toLowerCase() ?? "";
-          const kind = ["xlsx", "xlsm", "ods", "csv", "tsv", "tab"].includes(ext)
-            ? "sheets"
-            : "docx";
+          const kind = kindFromPath(path) ?? "docx";
           await invoke("open_document_window", { kind, filePath: path }).catch(
             (e: unknown) => console.error("[iframe-bridge] open failed", e)
           );

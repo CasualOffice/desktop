@@ -14,11 +14,13 @@ test-results/
 # (each has its own .git/). Treat as external dependencies.
 /docx/
 /sheets/
+/pdf/
 
 # Editor dists copied into the shell's public/ are build artifacts of the
 # upstream repos. Reproduce them with `pnpm prep:editors`.
 /apps/shell/public/docx/
 /apps/shell/public/sheets/
+/apps/shell/public/pdf/
 
 # IDE / OS noise
 .DS_Store

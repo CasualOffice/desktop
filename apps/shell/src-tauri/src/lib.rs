@@ -33,6 +33,7 @@ const MAX_RECENTS: usize = 20;
 enum DocKind {
     Docx,
     Sheets,
+    Pdf,
 }
 
 impl DocKind {
@@ -40,12 +41,14 @@ impl DocKind {
         match self {
             DocKind::Docx => "docx/index.html",
             DocKind::Sheets => "sheets/index.html",
+            DocKind::Pdf => "pdf/index.html",
         }
     }
     fn title_prefix(&self) -> &'static str {
         match self {
             DocKind::Docx => "Document",
             DocKind::Sheets => "Spreadsheet",
+            DocKind::Pdf => "PDF",
         }
     }
     fn from_path(path: &str) -> Option<Self> {
@@ -66,6 +69,8 @@ impl DocKind {
             || lower.ends_with(".psv")
         {
             Some(DocKind::Sheets)
+        } else if lower.ends_with(".pdf") {
+            Some(DocKind::Pdf)
         } else {
             None
         }
@@ -1149,7 +1154,7 @@ async fn pick_open_document(app: AppHandle) -> Result<Option<String>, String> {
             "Documents",
             &[
                 "docx", "odt", "txt", "md", "markdown", "xlsx", "xlsm", "ods", "csv", "tsv",
-                "tab", "psv",
+                "tab", "psv", "pdf",
             ],
         )
         .pick_file(move |p| {
