@@ -448,15 +448,17 @@ pub async fn ai_load_model(
         .await
         .map_err(|e| format!("spawn: {e}"))??;
 
-    handle.model_id = model_id;
+    handle.model_id = model_id.clone();
 
     *state.worker.lock().unwrap() = Some(handle);
+    let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": model_id }));
     Ok(())
 }
 
 #[tauri::command]
-pub fn ai_unload_model(state: tauri::State<'_, AiLocalState>) {
+pub fn ai_unload_model(app: AppHandle, state: tauri::State<'_, AiLocalState>) {
     kill_worker_any(&state.worker);
+    let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": null }));
 }
 
 #[tauri::command]
