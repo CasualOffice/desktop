@@ -48,6 +48,12 @@ struct InferRequest {
     id: String,
     prompt: String,
     max_tokens: u32,
+    /// Optional GBNF grammar. When present it is attached as a *lazy* grammar
+    /// triggered by `<tool_call>`, so free-form prose is allowed but any
+    /// tool-call the model emits is forced to valid JSON with a catalog tool
+    /// name. Absent for plain-text (rewrite/summarize) calls.
+    #[serde(default)]
+    grammar: Option<String>,
 }
 
 fn emit(out: &mut impl Write, id: &str, kind: &str, value: Option<&str>) {
@@ -133,9 +139,10 @@ fn run_request(
     // text) easily exceeds the 512 default, so raise n_batch to the context
     // size. n_ctx is 8192 to leave room for that prompt PLUS generation; the
     // physical ubatch is unchanged, so the compute buffer stays small.
+    const N_CTX: u32 = 8192;
     let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(8192))
-        .with_n_batch(8192);
+        .with_n_ctx(NonZeroU32::new(N_CTX))
+        .with_n_batch(N_CTX);
     let mut ctx = model
         .new_context(backend, ctx_params)
         .map_err(|e| format!("context: {e}"))?;
@@ -150,6 +157,19 @@ fn run_request(
     }
 
     let n_prompt = tokens.len();
+
+    // Budget check BEFORE prefill: if the prompt fills (or nearly fills) the
+    // context there is no room to generate. Previously this overflowed the KV
+    // cache and aborted the whole worker process (SIGABRT) — sometimes after
+    // already streaming tokens. Fail cleanly instead so the session survives.
+    if n_prompt as u32 >= N_CTX {
+        return Err(format!(
+            "TOO_LARGE: the request is {n_prompt} tokens but the model context is {N_CTX}. \
+             Select less text or ask about a smaller part of the document."
+        ));
+    }
+    // Never ask for more new tokens than the remaining context can hold.
+    let max_new = req.max_tokens.min(N_CTX - n_prompt as u32);
     let mut batch = LlamaBatch::new(n_prompt.max(512), 1);
     for (i, &tok) in tokens.iter().enumerate() {
         batch
@@ -158,14 +178,35 @@ fn run_request(
     }
     ctx.decode(&mut batch).map_err(|e| format!("prefill: {e}"))?;
 
-    // Near-greedy sampling (temp≈0) — deterministic for tool-call JSON.
-    let mut sampler =
-        LlamaSampler::chain([LlamaSampler::temp(0.05), LlamaSampler::greedy()], false);
+    // Near-greedy sampling (temp≈0) — deterministic for tool-call JSON. When a
+    // grammar is supplied, prepend a lazy grammar sampler triggered by
+    // `<tool_call>`: the model may still write prose, but once it opens a tool
+    // call the JSON is constrained to the schema (valid structure + a catalog
+    // tool name), which is the single biggest fix for malformed local tool
+    // calls. If grammar init fails we log and continue unconstrained — the
+    // parent validates the parsed call regardless, so we never hard-fail here.
+    let mut samplers: Vec<LlamaSampler> = Vec::new();
+    if let Some(grammar) = req.grammar.as_deref() {
+        let no_trigger_tokens: &[llama_cpp_2::token::LlamaToken] = &[];
+        match LlamaSampler::grammar_lazy(model, grammar, "root", ["<tool_call>"], no_trigger_tokens)
+        {
+            Ok(g) => samplers.push(g),
+            Err(e) => eprintln!("[ai-worker] grammar init failed, continuing unconstrained: {e}"),
+        }
+    }
+    samplers.push(LlamaSampler::temp(0.05));
+    samplers.push(LlamaSampler::greedy());
+    let mut sampler = LlamaSampler::chain(samplers, false);
 
     let mut n_cur = n_prompt;
     let mut seen = String::new(); // for stop-sequence detection
+    // Carries the trailing bytes of a multibyte character that a single token
+    // ended in the middle of. Qwen's byte-level BPE routinely splits a CJK char
+    // or emoji across two tokens; decoding each token in isolation would emit
+    // U+FFFD replacement chars. We buffer and only emit complete UTF-8.
+    let mut byte_buf: Vec<u8> = Vec::new();
 
-    for _ in 0..req.max_tokens {
+    for _ in 0..max_new {
         let tok = sampler.sample(&ctx, batch.n_tokens() as i32 - 1);
         sampler.accept(tok);
 
@@ -173,22 +214,42 @@ fn run_request(
             break;
         }
 
-        // Buffer must be large enough to hold the token's text piece, or
-        // llama.cpp returns InsufficientBufferSpace. 8 bytes overflowed on any
-        // multi-character / multibyte token (most words), aborting generation
-        // after a couple of tokens. 256 covers any realistic single-token piece;
-        // bytes + from_utf8_lossy keeps multibyte chars split across tokens intact.
+        // 256 covers any realistic single-token piece (8 overflowed on multibyte
+        // tokens, returning InsufficientBufferSpace).
         let bytes = model
             .token_to_piece_bytes(tok, 256, false, None)
             .map_err(|e| format!("piece: {e}"))?;
-        let piece = String::from_utf8_lossy(&bytes);
+        byte_buf.extend_from_slice(&bytes);
 
-        // Emit token immediately so the parent can stream it to the UI.
-        emit(out, &req.id, "tok", Some(&piece));
+        // Emit only the complete-UTF-8 prefix; keep any dangling multibyte tail
+        // in the buffer to be completed by the next token.
+        let piece: String = match std::str::from_utf8(&byte_buf) {
+            Ok(s) => {
+                let owned = s.to_string();
+                byte_buf.clear();
+                owned
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid == 0 {
+                    String::new()
+                } else {
+                    let owned =
+                        String::from_utf8_lossy(&byte_buf[..valid]).into_owned();
+                    byte_buf.drain(..valid);
+                    owned
+                }
+            }
+        };
 
-        seen.push_str(&piece);
-        if seen.contains("</tool_call>") || seen.contains("<|im_end|>") {
-            break;
+        if !piece.is_empty() {
+            // Emit token immediately so the parent can stream it to the UI.
+            emit(out, &req.id, "tok", Some(&piece));
+
+            seen.push_str(&piece);
+            if seen.contains("</tool_call>") || seen.contains("<|im_end|>") {
+                break;
+            }
         }
 
         batch.clear();

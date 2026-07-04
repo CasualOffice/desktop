@@ -614,12 +614,15 @@ pub async fn run_local_infer(
 
         let req_id = format!("r{:08x}", monotonic_ns());
         let prompt = build_qwen_prompt(&system, &messages, &tools)?;
+        // Constrain tool-call JSON to the catalog when tools are offered.
+        let grammar = build_tool_grammar(&tools);
 
         // Write the request to the worker's stdin.
         let req_json = serde_json::json!({
             "id": req_id,
             "prompt": prompt,
             "maxTokens": max_tokens,
+            "grammar": grammar,
         });
         writeln!(handle.stdin, "{}", req_json).map_err(|e| format!("write request: {e}"))?;
 
@@ -705,6 +708,45 @@ fn kill_worker_any(arc: &Arc<Mutex<Option<AiWorkerHandle>>>) {
         w.child.kill().ok();
     }
     *guard = None;
+}
+
+// ── Grammar building ──────────────────────────────────────────────────────────
+
+/// Build a GBNF grammar constraining the JSON that follows a `<tool_call>` tag
+/// to `{"name": <one of the catalog tool names>, "arguments": <json object>}`
+/// followed by `</tool_call>`. Returns `None` when there are no tools (plain
+/// text calls run unconstrained).
+///
+/// The grammar is applied lazily (triggered by `<tool_call>`) in the worker, so
+/// the model can still emit a free-text answer; only tool calls are forced
+/// well-formed. No regex `pattern` rules are used (llama.cpp rejects those).
+pub fn build_tool_grammar(tools: &serde_json::Value) -> Option<String> {
+    let arr = tools.as_array()?;
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .map(|n| format!("\"\\\"{n}\\\"\""))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let name_alts = names.join(" | ");
+    // Standard JSON sub-grammar for `arguments`, plus the tool_call wrapper.
+    let template = r##"
+root ::= ws "{" ws "\"name\"" ws ":" ws name ws "," ws "\"arguments\"" ws ":" ws object ws "}" ws "</tool_call>"
+name ::= __NAMES__
+object ::= "{" ws ( pair ( ws "," ws pair )* )? ws "}"
+pair ::= string ws ":" ws value
+value ::= object | array | string | number | "true" | "false" | "null"
+array ::= "[" ws ( value ( ws "," ws value )* )? ws "]"
+string ::= "\"" strchar* "\""
+strchar ::= [^"\\] | "\\" escape
+escape ::= ["\\/bfnrt] | "u" hex hex hex hex
+hex ::= [0-9a-fA-F]
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+ws ::= [ \t\n]*
+"##;
+    Some(template.replace("__NAMES__", &name_alts))
 }
 
 // ── Prompt building ───────────────────────────────────────────────────────────
@@ -1041,5 +1083,35 @@ mod parse_tests {
         // A JSON object without a "name" field must not be treated as a tool call.
         let t = "The config was {\"port\": 8080}.";
         assert_eq!(parse_to_anthropic_response(t).unwrap()["stop_reason"], "end_turn");
+    }
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::build_tool_grammar;
+
+    #[test]
+    fn none_when_no_tools() {
+        assert!(build_tool_grammar(&serde_json::json!([])).is_none());
+        assert!(build_tool_grammar(&serde_json::json!(null)).is_none());
+    }
+
+    #[test]
+    fn enumerates_catalog_tool_names() {
+        let tools = serde_json::json!([
+            { "name": "get_doc_stats", "input_schema": {} },
+            { "name": "rewrite_selection", "input_schema": {} },
+        ]);
+        let g = build_tool_grammar(&tools).expect("grammar");
+        // Each tool name appears as a quoted GBNF string-literal alternative.
+        assert!(g.contains(r#""\"get_doc_stats\"""#));
+        assert!(g.contains(r#""\"rewrite_selection\"""#));
+        assert!(g.contains(" | "));
+        // The wrapper forces the tool_call shape and closing tag.
+        assert!(g.contains(r#""\"name\"""#));
+        assert!(g.contains(r#""\"arguments\"""#));
+        assert!(g.contains("</tool_call>"));
+        // No regex `pattern` rules (llama.cpp rejects those).
+        assert!(!g.contains("pattern"));
     }
 }
