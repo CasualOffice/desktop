@@ -319,7 +319,7 @@ pub async fn ai_list_models(
     let active_id = state
         .worker
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|w| w.model_id.clone());
 
@@ -399,6 +399,17 @@ pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), S
     }
 
     drop(file);
+    // Guard against a truncated download: a dropped connection just ends the
+    // stream loop, and a short `.part` renamed into place would be loaded into
+    // llama.cpp as a corrupt model. Require the full expected byte count before
+    // promoting the temp file. (content_length from the response, else the
+    // catalog's declared size — HuggingFace serves content-length.)
+    if total_bytes > 0 && downloaded_bytes != total_bytes {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "download incomplete: got {downloaded_bytes} of {total_bytes} bytes"
+        ));
+    }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("rename: {e}"))?;
     let _ = app.emit("ai:download-complete", &model_id);
     Ok(())
@@ -450,7 +461,7 @@ pub async fn ai_load_model(
 
     handle.model_id = model_id.clone();
 
-    *state.worker.lock().unwrap() = Some(handle);
+    *state.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": model_id }));
     Ok(())
 }
@@ -466,7 +477,7 @@ pub fn ai_get_active_model(state: tauri::State<'_, AiLocalState>) -> Option<Stri
     state
         .worker
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|w| w.model_id.clone())
 }
@@ -494,7 +505,7 @@ pub async fn run_local_infer(
     max_tokens: u32,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = worker_arc.lock().unwrap();
+        let mut guard = worker_arc.lock().unwrap_or_else(|e| e.into_inner());
         let handle = guard.as_mut().ok_or("no local model loaded")?;
 
         let req_id = format!("r{:08x}", monotonic_ns());
@@ -575,7 +586,7 @@ pub async fn run_local_infer(
 // ── Worker lifecycle helpers ──────────────────────────────────────────────────
 
 fn kill_worker_if_id(arc: &Arc<Mutex<Option<AiWorkerHandle>>>, id: &str) {
-    let mut guard = arc.lock().unwrap();
+    let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().map(|w| w.model_id.as_str()) == Some(id) {
         if let Some(ref mut w) = *guard {
             w.child.kill().ok();
@@ -585,7 +596,7 @@ fn kill_worker_if_id(arc: &Arc<Mutex<Option<AiWorkerHandle>>>, id: &str) {
 }
 
 fn kill_worker_any(arc: &Arc<Mutex<Option<AiWorkerHandle>>>) {
-    let mut guard = arc.lock().unwrap();
+    let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut w) = *guard {
         w.child.kill().ok();
     }
