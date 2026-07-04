@@ -2183,6 +2183,48 @@ fn urlencoding_lite(s: &str) -> String {
 // `*_impl` helpers, with emphasis on the safety invariant: the real file is
 // only touched by the final atomic rename, so an aborted save never damages it.
 #[cfg(test)]
+mod docops_llm_tests {
+    use super::*;
+
+    /// The DocOps frontend sends the LLM payload nested under `args` with
+    /// camelCase fields (`maxTokens` / `apiKey`). Guard that deserialization
+    /// contract — a mismatch surfaced at runtime as
+    /// "missing required key args" / dropped fields and broke every AI call.
+    #[test]
+    fn docops_llm_args_deserializes_camelcase_payload() {
+        let json = serde_json::json!({
+            "model": "qwen2.5-1.5b-q4",
+            "system": "You are a writing assistant.",
+            "messages": [{ "role": "user", "content": "Summarize this." }],
+            "tools": [],
+            "maxTokens": 512,
+            "apiKey": ""
+        });
+        let args: DocopsLlmArgs = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(args.model, "qwen2.5-1.5b-q4");
+        assert_eq!(args.max_tokens, 512);
+        assert_eq!(args.api_key, "");
+        assert!(args.messages.is_array());
+    }
+
+    /// The inline actions + panel send a user message whose `content` is a plain
+    /// string. The native prompt builder must accept that and emit a valid Qwen
+    /// chatml prompt carrying the system + user text.
+    #[test]
+    fn build_qwen_prompt_handles_string_content() {
+        let messages = serde_json::json!([{ "role": "user", "content": "Summarize the report." }]);
+        let tools = serde_json::json!([]);
+        let prompt =
+            ai_local::build_qwen_prompt("You are a writing assistant.", &messages, &tools)
+                .expect("prompt builds");
+        assert!(prompt.contains("<|im_start|>system"));
+        assert!(prompt.contains("You are a writing assistant."));
+        assert!(prompt.contains("<|im_start|>user"));
+        assert!(prompt.contains("Summarize the report."));
+    }
+}
+
+#[cfg(test)]
 mod save_tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
