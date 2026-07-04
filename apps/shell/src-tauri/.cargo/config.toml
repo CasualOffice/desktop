@@ -1,0 +1,9 @@
+# The vendored `llama-cpp-sys-2` build forwards every `CMAKE_*` environment
+# variable to its CMake invocation. Pin the macOS deployment target here so
+# ggml's `std::filesystem` usage (introduced in macOS 10.15) compiles — without
+# it a fresh build fails with:
+#   error: 'path' is unavailable: introduced in macOS 10.15
+# because the Command Line Tools default the target below 10.15. Harmless on
+# Linux/Windows (CMake ignores the macOS-only variable there).
+[env]
+CMAKE_OSX_DEPLOYMENT_TARGET = "11.0"

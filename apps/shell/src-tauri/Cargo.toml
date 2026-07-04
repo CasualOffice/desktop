@@ -4,6 +4,10 @@ version = "0.0.5"
 description = "deskApp — cross-platform document editor wrapper"
 authors = ["Casual Office"]
 edition = "2021"
+# Two binaries live in this crate: the Tauri app (implicit, from src/main.rs)
+# and the `ai-worker` sidecar below. `tauri build` needs to know which one is
+# the app to bundle, so pin the default run target.
+default-run = "deskapp-shell"
 
 [lib]
 name = "deskapp_shell_lib"

@@ -165,8 +165,13 @@ fn run_request(
             break;
         }
 
+        // Buffer must be large enough to hold the token's text piece, or
+        // llama.cpp returns InsufficientBufferSpace. 8 bytes overflowed on any
+        // multi-character / multibyte token (most words), aborting generation
+        // after a couple of tokens. 256 covers any realistic single-token piece;
+        // bytes + from_utf8_lossy keeps multibyte chars split across tokens intact.
         let bytes = model
-            .token_to_piece_bytes(tok, 8, false, None)
+            .token_to_piece_bytes(tok, 256, false, None)
             .map_err(|e| format!("piece: {e}"))?;
         let piece = String::from_utf8_lossy(&bytes);
 
