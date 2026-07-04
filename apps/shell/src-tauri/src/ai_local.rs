@@ -33,9 +33,10 @@
 //! `Cargo.toml`), `ai-worker` is also compiled with Metal and llama.cpp uses the
 //! GPU automatically.  Apple Silicon's unified memory means no upload overhead.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -355,12 +356,41 @@ pub async fn ai_list_models(
         .collect())
 }
 
+/// Model ids with a download in flight. A second `ai_download_model` for the
+/// same id would `File::create` the SAME deterministic `.part` path and
+/// interleave writes into a corrupt file, so we refuse concurrent downloads.
+static DOWNLOADS_IN_PROGRESS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// RAII marker: clears the in-progress entry on every exit path (return, `?`,
+/// or panic), so a failed download never leaves the id stuck as "downloading".
+struct DownloadGuard(String);
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        DOWNLOADS_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 #[tauri::command]
 pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), String> {
     let entry = CATALOG
         .iter()
         .find(|e| e.id == model_id)
         .ok_or_else(|| format!("unknown model id: {model_id}"))?;
+
+    // Claim the download slot for this id, or bail if one is already running.
+    {
+        let mut set = DOWNLOADS_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !set.insert(model_id.clone()) {
+            return Err(format!("already downloading {model_id}"));
+        }
+    }
+    let _download_guard = DownloadGuard(model_id.clone());
 
     let dir = models_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
