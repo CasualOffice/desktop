@@ -178,20 +178,32 @@ fn run_request(
     }
     ctx.decode(&mut batch).map_err(|e| format!("prefill: {e}"))?;
 
-    // Near-greedy sampling (temp≈0) — deterministic for tool-call JSON. When a
-    // grammar is supplied, prepend a lazy grammar sampler triggered by
-    // `<tool_call>`: the model may still write prose, but once it opens a tool
-    // call the JSON is constrained to the schema (valid structure + a catalog
-    // tool name), which is the single biggest fix for malformed local tool
-    // calls. If grammar init fails we log and continue unconstrained — the
-    // parent validates the parsed call regardless, so we never hard-fail here.
+    // Near-greedy sampling (temp≈0) — deterministic for tool-call JSON.
+    //
+    // Grammar-constrained tool calls are plumbed through (`req.grammar` +
+    // build_tool_grammar on the parent) but DISABLED by default: on-device
+    // testing showed `LlamaSampler::grammar_lazy` aborts the whole worker
+    // process in this llama-cpp-sys build — a C++ exception crosses the FFI
+    // boundary ("Rust cannot catch foreign exceptions, aborting"), even for a
+    // trivially-valid grammar, so the Ok/Err match cannot catch it. A crashing
+    // worker is strictly worse than an unconstrained one, and the loaded models
+    // already emit valid <tool_call> JSON for the common cases; tool-name safety
+    // is enforced parser-side against the catalog. Opt in with AI_WORKER_GRAMMAR=1
+    // only when investigating a fixed grammar_lazy.
     let mut samplers: Vec<LlamaSampler> = Vec::new();
-    if let Some(grammar) = req.grammar.as_deref() {
-        let no_trigger_tokens: &[llama_cpp_2::token::LlamaToken] = &[];
-        match LlamaSampler::grammar_lazy(model, grammar, "root", ["<tool_call>"], no_trigger_tokens)
-        {
-            Ok(g) => samplers.push(g),
-            Err(e) => eprintln!("[ai-worker] grammar init failed, continuing unconstrained: {e}"),
+    if std::env::var("AI_WORKER_GRAMMAR").is_ok() {
+        if let Some(grammar) = req.grammar.as_deref() {
+            let no_trigger_tokens: &[llama_cpp_2::token::LlamaToken] = &[];
+            match LlamaSampler::grammar_lazy(
+                model,
+                grammar,
+                "root",
+                ["<tool_call>"],
+                no_trigger_tokens,
+            ) {
+                Ok(g) => samplers.push(g),
+                Err(e) => eprintln!("[ai-worker] grammar init failed, unconstrained: {e}"),
+            }
         }
     }
     samplers.push(LlamaSampler::temp(0.05));
