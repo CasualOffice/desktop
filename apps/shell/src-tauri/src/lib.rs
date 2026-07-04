@@ -874,7 +874,10 @@ async fn save_document(path: String, bytes: Vec<u8>) -> Result<(), String> {
     if bytes.is_empty() {
         return Err(format!("refusing to write 0 bytes to {path}"));
     }
-    std::fs::write(&path, &bytes).map_err(|e| format!("write {path}: {e}"))
+    // Atomic (temp + rename) — a crash mid-write leaves the original file
+    // intact instead of a truncated half-write. The iframe save path reaches
+    // this command directly, so it must be as crash-safe as the chunked bridge.
+    atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| format!("write {path}: {e}"))
 }
 
 /// Rename the file backing a document window on disk, in place (same
@@ -1386,7 +1389,7 @@ async fn save_document_as(
     if bytes.is_empty() {
         return Err("refusing to save 0 bytes".to_string());
     }
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
     let s = path.to_string_lossy().to_string();
     touch_recent(&app, &state, &s);
     Ok(Some(s))
