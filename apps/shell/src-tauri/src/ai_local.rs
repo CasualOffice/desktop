@@ -790,36 +790,125 @@ pub fn build_qwen_prompt(
 // ── Response parsing ──────────────────────────────────────────────────────────
 
 fn parse_to_anthropic_response(text: &str) -> Result<serde_json::Value, String> {
-    if let (Some(start), Some(end)) = (text.find("<tool_call>"), text.find("</tool_call>")) {
-        let json_str = text[start + "<tool_call>".len()..end].trim();
-        if let Ok(call) = serde_json::from_str::<serde_json::Value>(json_str) {
-            let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
-            let arguments = call
-                .get("arguments")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-            let pre = text[..start].trim();
-            let mut content: Vec<serde_json::Value> = vec![];
-            if !pre.is_empty() {
-                content.push(serde_json::json!({"type": "text", "text": pre}));
-            }
-            content.push(serde_json::json!({
-                "type": "tool_use",
-                "id": format!("tu_{:08x}", monotonic_ns()),
-                "name": name,
-                "input": arguments,
-            }));
-            return Ok(serde_json::json!({
-                "content": content,
-                "stop_reason": "tool_use",
-            }));
+    if let Some((call, pre)) = extract_tool_call(text) {
+        let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
+        let arguments = call
+            .get("arguments")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let mut content: Vec<serde_json::Value> = vec![];
+        if !pre.trim().is_empty() {
+            content.push(serde_json::json!({"type": "text", "text": pre.trim()}));
         }
+        content.push(serde_json::json!({
+            "type": "tool_use",
+            "id": format!("tu_{:08x}", monotonic_ns()),
+            "name": name,
+            "input": arguments,
+        }));
+        return Ok(serde_json::json!({
+            "content": content,
+            "stop_reason": "tool_use",
+        }));
     }
 
     Ok(serde_json::json!({
         "content": [{"type": "text", "text": text}],
         "stop_reason": "end_turn",
     }))
+}
+
+/// Extract a `{ "name", "arguments" }` tool call from a small-model response,
+/// tolerating format drift. Returns `(call_json, leading_text_before_the_call)`.
+///
+/// Handled shapes (in priority order):
+///   1. `<tool_call> ... </tool_call>` — canonical Qwen/Hermes tags.
+///   2. `<tool_call>` with no closing tag (model stopped early / dropped `</tool_call>`).
+///   3. A ```json … ``` (or bare ```) fenced block containing the JSON.
+///   4. Untagged: the first balanced `{...}` object that parses and has a `name` field.
+fn extract_tool_call(text: &str) -> Option<(serde_json::Value, String)> {
+    // 1 & 2 — opening <tool_call> tag present.
+    if let Some(open) = text.find("<tool_call>") {
+        let after = open + "<tool_call>".len();
+        let inner = match text[after..].find("</tool_call>") {
+            Some(close) => &text[after..after + close],
+            None => &text[after..], // dropped closing tag — take the rest
+        };
+        if let Some(call) = parse_tool_call_json(inner) {
+            return Some((call, text[..open].to_string()));
+        }
+    }
+
+    // 3 — markdown-fenced JSON: ```json { ... } ``` or ``` { ... } ```
+    if let Some(fence_start) = text.find("```") {
+        let rest = &text[fence_start + 3..];
+        // skip an optional language tag up to the first newline
+        let body_start = rest.find('\n').map(|n| n + 1).unwrap_or(0);
+        let body = &rest[body_start..];
+        let body = body.split("```").next().unwrap_or(body);
+        if let Some(call) = parse_tool_call_json(body) {
+            return Some((call, text[..fence_start].to_string()));
+        }
+    }
+
+    // 4 — untagged bare JSON object that looks like a tool call.
+    if let Some(obj_start) = text.find('{') {
+        if let Some(call) = parse_tool_call_json(&text[obj_start..]) {
+            if call.get("name").and_then(|n| n.as_str()).is_some() {
+                return Some((call, text[..obj_start].to_string()));
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse a `{ "name", "arguments" }` object out of a slice, tolerating trailing
+/// prose after the closing brace by scanning for the first balanced object.
+fn parse_tool_call_json(s: &str) -> Option<serde_json::Value> {
+    let s = s.trim();
+    // Fast path: the whole slice is valid JSON.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    // Slow path: find the first balanced { ... } (ignoring braces inside strings).
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let candidate = &s[start..=i];
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
+                        if v.is_object() {
+                            return Some(v);
+                        }
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -838,5 +927,69 @@ fn fmt_bytes(n: u64) -> String {
         format!("{} MB", n >> 20)
     } else {
         format!("{} KB", n >> 10)
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::parse_to_anthropic_response;
+
+    fn is_tool_use(v: &serde_json::Value, name: &str) -> bool {
+        v["stop_reason"] == "tool_use"
+            && v["content"]
+                .as_array()
+                .map(|c| c.iter().any(|b| b["type"] == "tool_use" && b["name"] == name))
+                .unwrap_or(false)
+    }
+
+    #[test]
+    fn canonical_tags() {
+        let t = "<tool_call>\n{\"name\": \"get_doc_stats\", \"arguments\": {}}\n</tool_call>";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn tags_on_same_line() {
+        let t = "<tool_call>{\"name\":\"get_outline\",\"arguments\":{}}</tool_call>";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_outline"));
+    }
+
+    #[test]
+    fn missing_closing_tag() {
+        let t = "<tool_call>\n{\"name\": \"get_doc_stats\", \"arguments\": {}}";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn markdown_json_fence() {
+        let t = "```json\n{\"name\": \"find_text\", \"arguments\": {\"query\": \"foo\"}}\n```";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "find_text"));
+    }
+
+    #[test]
+    fn bare_json_no_tags() {
+        let t = "{\"name\": \"get_doc_stats\", \"arguments\": {}}";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn trailing_prose_after_json() {
+        let t = "<tool_call>\n{\"name\": \"get_doc_stats\", \"arguments\": {}}\n</tool_call>\nLet me check.";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn plain_text_is_end_turn() {
+        let t = "Here is a summary of your document.";
+        let v = parse_to_anthropic_response(t).unwrap();
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!(v["content"][0]["text"], "Here is a summary of your document.");
+    }
+
+    #[test]
+    fn prose_with_braces_not_a_tool_call() {
+        // A JSON object without a "name" field must not be treated as a tool call.
+        let t = "The config was {\"port\": 8080}.";
+        assert_eq!(parse_to_anthropic_response(t).unwrap()["stop_reason"], "end_turn");
     }
 }
