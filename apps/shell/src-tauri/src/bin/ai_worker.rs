@@ -127,7 +127,15 @@ fn run_request(
     req: &InferRequest,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(4096));
+    // n_batch must be >= the prompt length we decode in one llama_decode call,
+    // or llama.cpp aborts with `n_tokens_all <= cparams.n_batch`. The DocOps
+    // prompt (long system prompt + 17-tool catalog + tool results with document
+    // text) easily exceeds the 512 default, so raise n_batch to the context
+    // size. n_ctx is 8192 to leave room for that prompt PLUS generation; the
+    // physical ubatch is unchanged, so the compute buffer stays small.
+    let ctx_params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(8192))
+        .with_n_batch(8192);
     let mut ctx = model
         .new_context(backend, ctx_params)
         .map_err(|e| format!("context: {e}"))?;
