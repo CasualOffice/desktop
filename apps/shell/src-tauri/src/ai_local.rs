@@ -399,6 +399,17 @@ pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), S
     }
 
     drop(file);
+    // Guard against a truncated download: a dropped connection just ends the
+    // stream loop, and a short `.part` renamed into place would be loaded into
+    // llama.cpp as a corrupt model. Require the full expected byte count before
+    // promoting the temp file. (content_length from the response, else the
+    // catalog's declared size — HuggingFace serves content-length.)
+    if total_bytes > 0 && downloaded_bytes != total_bytes {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "download incomplete: got {downloaded_bytes} of {total_bytes} bytes"
+        ));
+    }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("rename: {e}"))?;
     let _ = app.emit("ai:download-complete", &model_id);
     Ok(())
