@@ -398,22 +398,48 @@ pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), S
     let dest = dir.join(entry.filename);
     let tmp = dir.join(format!("{}.part", entry.filename));
 
-    let resp = reqwest::Client::new()
-        .get(entry.url)
-        .send()
-        .await
-        .map_err(|e| format!("request: {e}"))?;
+    // Resume a prior partial download if a `.part` is present — for the same
+    // URL the bytes are deterministic, so an existing prefix is valid.
+    let resume_from = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+
+    let mut request = reqwest::Client::new().get(entry.url);
+    if resume_from > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+    }
+    let resp = request.send().await.map_err(|e| format!("request: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("server returned {}", resp.status()));
     }
 
-    let total_bytes = resp.content_length().unwrap_or(entry.size_bytes);
-    let mut downloaded_bytes: u64 = 0;
+    // 206 = the server honored our Range (body is the remaining bytes, appended
+    // to the existing prefix). Anything else (200) = it sent the whole file, so
+    // truncate and start over.
+    let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let start = if is_partial { resume_from } else { 0 };
+    // For 206 content_length is the REMAINING size; add the prefix for the total.
+    let body_len = resp.content_length().unwrap_or(0);
+    let total_bytes = if is_partial {
+        start + body_len
+    } else if body_len > 0 {
+        body_len
+    } else {
+        entry.size_bytes
+    };
 
-    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create: {e}"))?;
+    let mut file = if is_partial {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp)
+            .map_err(|e| format!("open .part: {e}"))?
+    } else {
+        std::fs::File::create(&tmp).map_err(|e| format!("create: {e}"))?
+    };
+    let mut downloaded_bytes: u64 = start;
     let mut stream = resp.bytes_stream();
 
+    // A stream error (dropped connection) returns early via `?` and leaves the
+    // `.part` on disk, so the next call resumes from where this one stopped.
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("stream: {e}"))?;
         file.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
@@ -429,15 +455,13 @@ pub async fn ai_download_model(app: AppHandle, model_id: String) -> Result<(), S
     }
 
     drop(file);
-    // Guard against a truncated download: a dropped connection just ends the
-    // stream loop, and a short `.part` renamed into place would be loaded into
-    // llama.cpp as a corrupt model. Require the full expected byte count before
-    // promoting the temp file. (content_length from the response, else the
-    // catalog's declared size — HuggingFace serves content-length.)
+    // Guard against a truncated download: a stream that ends short would, if
+    // promoted, load into llama.cpp as a corrupt model. Require the full
+    // expected byte count before renaming. The `.part` is KEPT so a re-trigger
+    // resumes rather than restarting from zero.
     if total_bytes > 0 && downloaded_bytes != total_bytes {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!(
-            "download incomplete: got {downloaded_bytes} of {total_bytes} bytes"
+            "download incomplete: got {downloaded_bytes} of {total_bytes} bytes (will resume on retry)"
         ));
     }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("rename: {e}"))?;
