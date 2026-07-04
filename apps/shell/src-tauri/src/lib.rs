@@ -804,7 +804,11 @@ async fn read_document_chunk(
     let mut f = std::fs::File::open(&path).map_err(|e| format!("open {path}: {e}"))?;
     f.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek {path}@{offset}: {e}"))?;
-    let mut buf = vec![0u8; length as usize];
+    // Clamp the caller-supplied length so a bogus/huge value can't abort the
+    // process on a giant up-front allocation. 16 MB is well above the ~1 MB the
+    // JS callers request; the read stops at EOF regardless.
+    const MAX_CHUNK: u64 = 16 * 1024 * 1024;
+    let mut buf = vec![0u8; length.min(MAX_CHUNK) as usize];
     let n = f.read(&mut buf).map_err(|e| format!("read {path}: {e}"))?;
     buf.truncate(n);
     Ok(buf)
@@ -864,6 +868,12 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn save_document(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    // Refuse a 0-byte write — a degenerate/empty serialization would otherwise
+    // truncate the user's real file. The top-level bridge guards this; the
+    // iframe save path reaches here directly, so guard it here too.
+    if bytes.is_empty() {
+        return Err(format!("refusing to write 0 bytes to {path}"));
+    }
     std::fs::write(&path, &bytes).map_err(|e| format!("write {path}: {e}"))
 }
 
@@ -1373,6 +1383,9 @@ async fn save_document_as(
     let Some(path) = chosen else {
         return Ok(None);
     };
+    if bytes.is_empty() {
+        return Err("refusing to save 0 bytes".to_string());
+    }
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     let s = path.to_string_lossy().to_string();
     touch_recent(&app, &state, &s);
