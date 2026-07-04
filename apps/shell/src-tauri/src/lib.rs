@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod ai_local;
+mod fonts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2102,6 +2103,7 @@ pub fn run() {
             ai_local::ai_unload_model,
             ai_local::ai_get_active_model,
             ai_local::ai_local_infer,
+            fonts::resolve_system_font,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

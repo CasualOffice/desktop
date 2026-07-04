@@ -22,6 +22,12 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
+# System-font resolution for the PDF editor: read the genuine installed face
+# (real Calibri/Arial/…) by family+weight+style and hand its bytes to the webview
+# so pdf-lib embeds the real typeface. base64 avoids large-Vec<u8>-over-JSON
+# truncation (same reason the document reader chunks).
+fontdb = "0.18"
+base64 = "0.22"
 tauri-plugin-single-instance = "2"
 # In-app auto-update from GitHub releases (signed updater artifacts +
 # latest.json); plugin-process supplies the relaunch after an update installs.
