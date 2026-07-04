@@ -2026,6 +2026,13 @@ pub fn run() {
             app.manage(DirtyState::default());
             app.manage(WatchState::default());
             app.manage(ai_local::AiLocalState::new());
+            // Bring the last-used local model back online in the background so
+            // AI works immediately after launch (the worker process dies with
+            // the app, so it must be re-spawned each start).
+            {
+                let ai_state = app.state::<ai_local::AiLocalState>();
+                ai_local::auto_load_downloaded_model(app.handle().clone(), ai_state.worker.clone());
+            }
 
             // Guard the launcher window too. In same-window open mode the
             // launcher ("main") navigates in-place into the editor, so without

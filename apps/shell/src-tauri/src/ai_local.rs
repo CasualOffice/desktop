@@ -516,8 +516,44 @@ pub async fn ai_load_model(
     handle.model_id = model_id.clone();
 
     *state.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    // Remember this as the model to auto-load on the next launch — the worker is
+    // a child process that dies with the app, so without this the user would
+    // have to re-load a model every time they reopen the app.
+    let _ = std::fs::write(models_dir(&app).join(".active_model"), &model_id);
     let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": model_id }));
     Ok(())
+}
+
+/// Load — in the background — the model the user last used (or, failing that,
+/// any downloaded catalog model) so local AI works right after launch without a
+/// manual "load" step. Called once from the Tauri setup hook. No-op when no
+/// model is downloaded.
+pub fn auto_load_downloaded_model(app: AppHandle, worker: Arc<Mutex<Option<AiWorkerHandle>>>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = models_dir(&app);
+        let last = std::fs::read_to_string(dir.join(".active_model"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        // Prefer the last-loaded model; otherwise the first downloaded entry.
+        let chosen = CATALOG
+            .iter()
+            .find(|e| last.as_deref() == Some(e.id) && dir.join(e.filename).exists())
+            .or_else(|| CATALOG.iter().find(|e| dir.join(e.filename).exists()));
+        let Some(entry) = chosen else {
+            eprintln!("[ai] auto-load: no downloaded model found");
+            return;
+        };
+        let path = dir.join(entry.filename);
+        match start_worker(&path) {
+            Ok(mut handle) => {
+                handle.model_id = entry.id.to_string();
+                *worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": entry.id }));
+                eprintln!("[ai] auto-loaded model {}", entry.id);
+            }
+            Err(e) => eprintln!("[ai] auto-load failed for {}: {e}", entry.id),
+        }
+    });
 }
 
 #[tauri::command]
