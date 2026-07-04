@@ -36,6 +36,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -198,12 +199,18 @@ pub struct AiWorkerHandle {
 
 pub struct AiLocalState {
     pub worker: Arc<Mutex<Option<AiWorkerHandle>>>,
+    /// True once a local model has been loaded (and until it is explicitly
+    /// unloaded). Stays true even if the worker process later dies, so the
+    /// caller knows the user intended local-only inference and must NOT be
+    /// silently redirected to a remote cloud provider. See docops_llm_call.
+    pub local_active: Arc<AtomicBool>,
 }
 
 impl AiLocalState {
     pub fn new() -> Self {
         Self {
             worker: Arc::new(Mutex::new(None)),
+            local_active: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -516,6 +523,7 @@ pub async fn ai_load_model(
     handle.model_id = model_id.clone();
 
     *state.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    state.local_active.store(true, Ordering::Relaxed);
     // Remember this as the model to auto-load on the next launch — the worker is
     // a child process that dies with the app, so without this the user would
     // have to re-load a model every time they reopen the app.
@@ -528,7 +536,11 @@ pub async fn ai_load_model(
 /// any downloaded catalog model) so local AI works right after launch without a
 /// manual "load" step. Called once from the Tauri setup hook. No-op when no
 /// model is downloaded.
-pub fn auto_load_downloaded_model(app: AppHandle, worker: Arc<Mutex<Option<AiWorkerHandle>>>) {
+pub fn auto_load_downloaded_model(
+    app: AppHandle,
+    worker: Arc<Mutex<Option<AiWorkerHandle>>>,
+    local_active: Arc<AtomicBool>,
+) {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = models_dir(&app);
         let last = std::fs::read_to_string(dir.join(".active_model"))
@@ -548,6 +560,7 @@ pub fn auto_load_downloaded_model(app: AppHandle, worker: Arc<Mutex<Option<AiWor
             Ok(mut handle) => {
                 handle.model_id = entry.id.to_string();
                 *worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                local_active.store(true, Ordering::Relaxed);
                 let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": entry.id }));
                 eprintln!("[ai] auto-loaded model {}", entry.id);
             }
@@ -559,6 +572,7 @@ pub fn auto_load_downloaded_model(app: AppHandle, worker: Arc<Mutex<Option<AiWor
 #[tauri::command]
 pub fn ai_unload_model(app: AppHandle, state: tauri::State<'_, AiLocalState>) {
     kill_worker_any(&state.worker);
+    state.local_active.store(false, Ordering::Relaxed);
     let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": null }));
 }
 

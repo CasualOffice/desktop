@@ -1910,7 +1910,12 @@ async fn docops_llm_call(
 ) -> Result<serde_json::Value, String> {
     // If a local model worker is running, route through it.
     // Streaming tokens are emitted as ai:stream-token events while this awaits.
-    if ai_state.worker.lock().unwrap().is_some() {
+    if ai_state
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
         return ai_local::run_local_infer(
             ai_state.worker.clone(),
             app,
@@ -1922,8 +1927,30 @@ async fn docops_llm_call(
         .await;
     }
 
-    let endpoint = std::env::var("LLM_ENDPOINT")
-        .unwrap_or_else(|_| "https://api.anthropic.com/v1/messages".to_string());
+    // No worker is running. If the user loaded a local model (and it since
+    // crashed or is mid-restart), we must NEVER silently ship the document text
+    // to a remote cloud provider — that's a privacy breach. Fail loudly instead
+    // so the user can reload the model.
+    if ai_state
+        .local_active
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(
+            "The local model stopped. Open AI settings and reload your model — \
+             your document is never sent to the cloud."
+                .to_string(),
+        );
+    }
+
+    // Reaching a remote provider requires an EXPLICIT LLM_ENDPOINT. We do not
+    // default to api.anthropic.com: a desktop user who never configured a cloud
+    // provider should never have their document POSTed to one.
+    let endpoint = std::env::var("LLM_ENDPOINT").map_err(|_| {
+        "No local model is loaded and no remote LLM_ENDPOINT is configured. \
+         Load a local model in AI settings, or set LLM_ENDPOINT to opt into a \
+         remote provider."
+            .to_string()
+    })?;
 
     let server_key = std::env::var("LLM_API_KEY")
         .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
@@ -2031,7 +2058,11 @@ pub fn run() {
             // the app, so it must be re-spawned each start).
             {
                 let ai_state = app.state::<ai_local::AiLocalState>();
-                ai_local::auto_load_downloaded_model(app.handle().clone(), ai_state.worker.clone());
+                ai_local::auto_load_downloaded_model(
+                    app.handle().clone(),
+                    ai_state.worker.clone(),
+                    ai_state.local_active.clone(),
+                );
             }
 
             // Guard the launcher window too. In same-window open mode the
