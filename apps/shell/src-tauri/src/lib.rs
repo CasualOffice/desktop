@@ -14,6 +14,7 @@
 
 mod ai_local;
 mod fonts;
+mod vault;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2120,6 +2121,10 @@ pub fn run() {
             ai_local::ai_get_active_model,
             ai_local::ai_local_infer,
             fonts::resolve_system_font,
+            vault::identity_get,
+            vault::identity_set,
+            vault::token_get,
+            vault::token_set,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

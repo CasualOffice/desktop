@@ -57,6 +57,9 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # The feature merges with the base `llama-cpp-2 = "0.1"` entry above.
 [target.'cfg(target_os = "macos")'.dependencies]
 llama-cpp-2 = { version = "0.1", features = ["metal"] }
+# Native encrypted-at-rest vault (signing identity + AI/MCP creds) — macOS
+# Keychain via security-framework. See src/vault.rs.
+keyring = { version = "3", features = ["apple-native"] }
 # WebKit PDF — native WKWebView.createPDF (selectable text). Pinned to the
 # objc2 versions Tauri 2.11 / wry 0.55 resolve so `with_webview().inner()` works.
 objc2 = "0.6"
@@ -69,11 +72,17 @@ block2 = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "=2.0.2"
 gtk = "=0.18"
+# Native vault — Linux Secret Service (GNOME Keyring / KWallet) via D-Bus,
+# pure-Rust crypto session. See src/vault.rs.
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 # Windows/WebView2: ICoreWebView2_7::PrintToPdf. (Compiled on the Windows CI.)
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"
 windows = { version = "0.61", features = ["Win32_Foundation"] }
+# Native vault — Windows Credential Manager. Blobs are capped at 2560 bytes, so
+# vault.rs stores secrets chunked across multiple entries. See src/vault.rs.
+keyring = { version = "3", features = ["windows-native"] }
 
 [features]
 default = ["custom-protocol"]
