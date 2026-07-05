@@ -1274,6 +1274,11 @@ kbd {
   letter-spacing: 0.03em;
 }
 
+/* Distinguish the RAM-based "Recommended" hint from the blue "Active" badge. */
+.ai-model-badge--recommended {
+  background: var(--sheets, #1e7a4f);
+}
+
 .ai-model-card__desc {
   font-size: 11.5px;
   color: var(--muted);

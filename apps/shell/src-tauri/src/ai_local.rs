@@ -116,7 +116,7 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen2.5-1.5b-q4",
         name: "Qwen 2.5 Small (1.5B)",
-        description: "Recommended. Good quality for most document and sheet tasks.",
+        description: "Good quality for most document and sheet tasks. Low RAM.",
         size_bytes: 986_000_000,
         min_ram_bytes: 4 * 1024 * 1024 * 1024,  // 4 GB
         filename: "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
@@ -125,11 +125,29 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen2.5-3b-q4",
         name: "Qwen 2.5 Medium (3B)",
-        description: "Higher quality. Better at multi-step tasks. Needs ~4 GB RAM.",
+        description: "Higher quality. Better at multi-step tasks. Needs ~6 GB RAM.",
         size_bytes: 1_930_000_000,
         min_ram_bytes: 6 * 1024 * 1024 * 1024,  // 6 GB
         filename: "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
         url: "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+    },
+    CatalogEntry {
+        id: "qwen2.5-7b-q4",
+        name: "Qwen 2.5 Large (7B)",
+        description: "Best quality + strongest at agentic multi-step tasks. Needs ~10 GB RAM or a GPU.",
+        size_bytes: 4_680_000_000,
+        min_ram_bytes: 10 * 1024 * 1024 * 1024,  // 10 GB
+        filename: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    },
+    CatalogEntry {
+        id: "llama-3.1-8b-q4",
+        name: "Llama 3.1 (8B)",
+        description: "Top quality alternative. Strong reasoning + writing. Needs ~11 GB RAM or a GPU.",
+        size_bytes: 4_920_000_000,
+        min_ram_bytes: 11 * 1024 * 1024 * 1024,  // 11 GB
+        filename: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
     },
 ];
 
@@ -308,6 +326,9 @@ pub struct ModelInfo {
     pub compatible: bool,
     /// Human-readable note when `compatible` is false, or a performance tip.
     pub compatibility_note: Option<String>,
+    /// True for the single largest model this machine's RAM can comfortably run
+    /// — the UI highlights it as the default choice.
+    pub recommended: bool,
 }
 
 // ── Tauri commands ────────────────────────────────────────────────────────────
@@ -332,6 +353,17 @@ pub async fn ai_list_models(
         .map(|w| w.model_id.clone());
 
     let has_gpu = sys.has_metal || sys.has_cuda;
+
+    // Recommend the largest model this machine's RAM can comfortably hold. Gate
+    // on RAM even with a GPU: Apple Silicon's unified memory means the GPU shares
+    // system RAM, so an 8 GB Mac should not be steered to an 8B model. Falls back
+    // to the smallest model on very low-RAM devices.
+    let recommended_id = CATALOG
+        .iter()
+        .filter(|e| sys.total_ram_bytes >= e.min_ram_bytes)
+        .max_by_key(|e| e.size_bytes)
+        .map(|e| e.id)
+        .unwrap_or(CATALOG[0].id);
 
     Ok(CATALOG
         .iter()
@@ -358,6 +390,7 @@ pub async fn ai_list_models(
                 active: active_id.as_deref() == Some(e.id),
                 compatible,
                 compatibility_note,
+                recommended: e.id == recommended_id,
             }
         })
         .collect())

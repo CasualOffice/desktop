@@ -2747,6 +2747,7 @@ interface ModelInfo {
   active: boolean;
   compatible: boolean;
   compatibilityNote: string | null;
+  recommended: boolean;
 }
 
 function formatBytes(n: number): string {
@@ -2811,6 +2812,13 @@ async function renderAiModels() {
       const badge = document.createElement("span");
       badge.className = "ai-model-badge";
       badge.textContent = "Active";
+      nameRow.appendChild(badge);
+    } else if (m.recommended) {
+      // Steer the user to the largest model their RAM can run — better quality
+      // and the honest floor for "agentic on-device".
+      const badge = document.createElement("span");
+      badge.className = "ai-model-badge ai-model-badge--recommended";
+      badge.textContent = "Recommended";
       nameRow.appendChild(badge);
     }
 
