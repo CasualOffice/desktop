@@ -673,6 +673,11 @@ async fn open_document_window(
         .on_page_load(|win, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 let _ = win.show();
+                // Re-apply maximize on show: on macOS a window built
+                // `.maximized(true)` while `.visible(false)` frequently ignores
+                // it and opens at inner_size (1280x860), leaving the desktop
+                // wallpaper visible around a small window on larger displays.
+                let _ = win.maximize();
                 let _ = win.set_focus();
             }
         })
@@ -1807,6 +1812,9 @@ fn open_file_path(app: &AppHandle, path: String) {
     //      mount window without leaving the user fighting for focus.
     if let Ok(window) = built {
         let _ = window.show();
+        // Re-apply maximize on show (see the primary window builder) — macOS
+        // drops `.maximized(true)` set on a hidden window.
+        let _ = window.maximize();
         let _ = window.unminimize();
         let _ = window.set_always_on_top(true);
         let _ = window.set_focus();
