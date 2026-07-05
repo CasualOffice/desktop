@@ -36,6 +36,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -198,12 +199,18 @@ pub struct AiWorkerHandle {
 
 pub struct AiLocalState {
     pub worker: Arc<Mutex<Option<AiWorkerHandle>>>,
+    /// True once a local model has been loaded (and until it is explicitly
+    /// unloaded). Stays true even if the worker process later dies, so the
+    /// caller knows the user intended local-only inference and must NOT be
+    /// silently redirected to a remote cloud provider. See docops_llm_call.
+    pub local_active: Arc<AtomicBool>,
 }
 
 impl AiLocalState {
     pub fn new() -> Self {
         Self {
             worker: Arc::new(Mutex::new(None)),
+            local_active: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -516,13 +523,56 @@ pub async fn ai_load_model(
     handle.model_id = model_id.clone();
 
     *state.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    state.local_active.store(true, Ordering::Relaxed);
+    // Remember this as the model to auto-load on the next launch — the worker is
+    // a child process that dies with the app, so without this the user would
+    // have to re-load a model every time they reopen the app.
+    let _ = std::fs::write(models_dir(&app).join(".active_model"), &model_id);
     let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": model_id }));
     Ok(())
+}
+
+/// Load — in the background — the model the user last used (or, failing that,
+/// any downloaded catalog model) so local AI works right after launch without a
+/// manual "load" step. Called once from the Tauri setup hook. No-op when no
+/// model is downloaded.
+pub fn auto_load_downloaded_model(
+    app: AppHandle,
+    worker: Arc<Mutex<Option<AiWorkerHandle>>>,
+    local_active: Arc<AtomicBool>,
+) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = models_dir(&app);
+        let last = std::fs::read_to_string(dir.join(".active_model"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        // Prefer the last-loaded model; otherwise the first downloaded entry.
+        let chosen = CATALOG
+            .iter()
+            .find(|e| last.as_deref() == Some(e.id) && dir.join(e.filename).exists())
+            .or_else(|| CATALOG.iter().find(|e| dir.join(e.filename).exists()));
+        let Some(entry) = chosen else {
+            eprintln!("[ai] auto-load: no downloaded model found");
+            return;
+        };
+        let path = dir.join(entry.filename);
+        match start_worker(&path) {
+            Ok(mut handle) => {
+                handle.model_id = entry.id.to_string();
+                *worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                local_active.store(true, Ordering::Relaxed);
+                let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": entry.id }));
+                eprintln!("[ai] auto-loaded model {}", entry.id);
+            }
+            Err(e) => eprintln!("[ai] auto-load failed for {}: {e}", entry.id),
+        }
+    });
 }
 
 #[tauri::command]
 pub fn ai_unload_model(app: AppHandle, state: tauri::State<'_, AiLocalState>) {
     kill_worker_any(&state.worker);
+    state.local_active.store(false, Ordering::Relaxed);
     let _ = app.emit("ai:model-changed", serde_json::json!({ "modelId": null }));
 }
 
@@ -564,12 +614,15 @@ pub async fn run_local_infer(
 
         let req_id = format!("r{:08x}", monotonic_ns());
         let prompt = build_qwen_prompt(&system, &messages, &tools)?;
+        // Constrain tool-call JSON to the catalog when tools are offered.
+        let grammar = build_tool_grammar(&tools);
 
         // Write the request to the worker's stdin.
         let req_json = serde_json::json!({
             "id": req_id,
             "prompt": prompt,
             "maxTokens": max_tokens,
+            "grammar": grammar,
         });
         writeln!(handle.stdin, "{}", req_json).map_err(|e| format!("write request: {e}"))?;
 
@@ -655,6 +708,45 @@ fn kill_worker_any(arc: &Arc<Mutex<Option<AiWorkerHandle>>>) {
         w.child.kill().ok();
     }
     *guard = None;
+}
+
+// ── Grammar building ──────────────────────────────────────────────────────────
+
+/// Build a GBNF grammar constraining the JSON that follows a `<tool_call>` tag
+/// to `{"name": <one of the catalog tool names>, "arguments": <json object>}`
+/// followed by `</tool_call>`. Returns `None` when there are no tools (plain
+/// text calls run unconstrained).
+///
+/// The grammar is applied lazily (triggered by `<tool_call>`) in the worker, so
+/// the model can still emit a free-text answer; only tool calls are forced
+/// well-formed. No regex `pattern` rules are used (llama.cpp rejects those).
+pub fn build_tool_grammar(tools: &serde_json::Value) -> Option<String> {
+    let arr = tools.as_array()?;
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .map(|n| format!("\"\\\"{n}\\\"\""))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let name_alts = names.join(" | ");
+    // Standard JSON sub-grammar for `arguments`, plus the tool_call wrapper.
+    let template = r##"
+root ::= ws "{" ws "\"name\"" ws ":" ws name ws "," ws "\"arguments\"" ws ":" ws object ws "}" ws "</tool_call>"
+name ::= __NAMES__
+object ::= "{" ws ( pair ( ws "," ws pair )* )? ws "}"
+pair ::= string ws ":" ws value
+value ::= object | array | string | number | "true" | "false" | "null"
+array ::= "[" ws ( value ( ws "," ws value )* )? ws "]"
+string ::= "\"" strchar* "\""
+strchar ::= [^"\\] | "\\" escape
+escape ::= ["\\/bfnrt] | "u" hex hex hex hex
+hex ::= [0-9a-fA-F]
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+ws ::= [ \t\n]*
+"##;
+    Some(template.replace("__NAMES__", &name_alts))
 }
 
 // ── Prompt building ───────────────────────────────────────────────────────────
@@ -790,36 +882,125 @@ pub fn build_qwen_prompt(
 // ── Response parsing ──────────────────────────────────────────────────────────
 
 fn parse_to_anthropic_response(text: &str) -> Result<serde_json::Value, String> {
-    if let (Some(start), Some(end)) = (text.find("<tool_call>"), text.find("</tool_call>")) {
-        let json_str = text[start + "<tool_call>".len()..end].trim();
-        if let Ok(call) = serde_json::from_str::<serde_json::Value>(json_str) {
-            let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
-            let arguments = call
-                .get("arguments")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-            let pre = text[..start].trim();
-            let mut content: Vec<serde_json::Value> = vec![];
-            if !pre.is_empty() {
-                content.push(serde_json::json!({"type": "text", "text": pre}));
-            }
-            content.push(serde_json::json!({
-                "type": "tool_use",
-                "id": format!("tu_{:08x}", monotonic_ns()),
-                "name": name,
-                "input": arguments,
-            }));
-            return Ok(serde_json::json!({
-                "content": content,
-                "stop_reason": "tool_use",
-            }));
+    if let Some((call, pre)) = extract_tool_call(text) {
+        let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
+        let arguments = call
+            .get("arguments")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let mut content: Vec<serde_json::Value> = vec![];
+        if !pre.trim().is_empty() {
+            content.push(serde_json::json!({"type": "text", "text": pre.trim()}));
         }
+        content.push(serde_json::json!({
+            "type": "tool_use",
+            "id": format!("tu_{:08x}", monotonic_ns()),
+            "name": name,
+            "input": arguments,
+        }));
+        return Ok(serde_json::json!({
+            "content": content,
+            "stop_reason": "tool_use",
+        }));
     }
 
     Ok(serde_json::json!({
         "content": [{"type": "text", "text": text}],
         "stop_reason": "end_turn",
     }))
+}
+
+/// Extract a `{ "name", "arguments" }` tool call from a small-model response,
+/// tolerating format drift. Returns `(call_json, leading_text_before_the_call)`.
+///
+/// Handled shapes (in priority order):
+///   1. `<tool_call> ... </tool_call>` — canonical Qwen/Hermes tags.
+///   2. `<tool_call>` with no closing tag (model stopped early / dropped `</tool_call>`).
+///   3. A ```json … ``` (or bare ```) fenced block containing the JSON.
+///   4. Untagged: the first balanced `{...}` object that parses and has a `name` field.
+fn extract_tool_call(text: &str) -> Option<(serde_json::Value, String)> {
+    // 1 & 2 — opening <tool_call> tag present.
+    if let Some(open) = text.find("<tool_call>") {
+        let after = open + "<tool_call>".len();
+        let inner = match text[after..].find("</tool_call>") {
+            Some(close) => &text[after..after + close],
+            None => &text[after..], // dropped closing tag — take the rest
+        };
+        if let Some(call) = parse_tool_call_json(inner) {
+            return Some((call, text[..open].to_string()));
+        }
+    }
+
+    // 3 — markdown-fenced JSON: ```json { ... } ``` or ``` { ... } ```
+    if let Some(fence_start) = text.find("```") {
+        let rest = &text[fence_start + 3..];
+        // skip an optional language tag up to the first newline
+        let body_start = rest.find('\n').map(|n| n + 1).unwrap_or(0);
+        let body = &rest[body_start..];
+        let body = body.split("```").next().unwrap_or(body);
+        if let Some(call) = parse_tool_call_json(body) {
+            return Some((call, text[..fence_start].to_string()));
+        }
+    }
+
+    // 4 — untagged bare JSON object that looks like a tool call.
+    if let Some(obj_start) = text.find('{') {
+        if let Some(call) = parse_tool_call_json(&text[obj_start..]) {
+            if call.get("name").and_then(|n| n.as_str()).is_some() {
+                return Some((call, text[..obj_start].to_string()));
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse a `{ "name", "arguments" }` object out of a slice, tolerating trailing
+/// prose after the closing brace by scanning for the first balanced object.
+fn parse_tool_call_json(s: &str) -> Option<serde_json::Value> {
+    let s = s.trim();
+    // Fast path: the whole slice is valid JSON.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    // Slow path: find the first balanced { ... } (ignoring braces inside strings).
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let candidate = &s[start..=i];
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
+                        if v.is_object() {
+                            return Some(v);
+                        }
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -838,5 +1019,99 @@ fn fmt_bytes(n: u64) -> String {
         format!("{} MB", n >> 20)
     } else {
         format!("{} KB", n >> 10)
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::parse_to_anthropic_response;
+
+    fn is_tool_use(v: &serde_json::Value, name: &str) -> bool {
+        v["stop_reason"] == "tool_use"
+            && v["content"]
+                .as_array()
+                .map(|c| c.iter().any(|b| b["type"] == "tool_use" && b["name"] == name))
+                .unwrap_or(false)
+    }
+
+    #[test]
+    fn canonical_tags() {
+        let t = "<tool_call>\n{\"name\": \"get_doc_stats\", \"arguments\": {}}\n</tool_call>";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn tags_on_same_line() {
+        let t = "<tool_call>{\"name\":\"get_outline\",\"arguments\":{}}</tool_call>";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_outline"));
+    }
+
+    #[test]
+    fn missing_closing_tag() {
+        let t = "<tool_call>\n{\"name\": \"get_doc_stats\", \"arguments\": {}}";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn markdown_json_fence() {
+        let t = "```json\n{\"name\": \"find_text\", \"arguments\": {\"query\": \"foo\"}}\n```";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "find_text"));
+    }
+
+    #[test]
+    fn bare_json_no_tags() {
+        let t = "{\"name\": \"get_doc_stats\", \"arguments\": {}}";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn trailing_prose_after_json() {
+        let t = "<tool_call>\n{\"name\": \"get_doc_stats\", \"arguments\": {}}\n</tool_call>\nLet me check.";
+        assert!(is_tool_use(&parse_to_anthropic_response(t).unwrap(), "get_doc_stats"));
+    }
+
+    #[test]
+    fn plain_text_is_end_turn() {
+        let t = "Here is a summary of your document.";
+        let v = parse_to_anthropic_response(t).unwrap();
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!(v["content"][0]["text"], "Here is a summary of your document.");
+    }
+
+    #[test]
+    fn prose_with_braces_not_a_tool_call() {
+        // A JSON object without a "name" field must not be treated as a tool call.
+        let t = "The config was {\"port\": 8080}.";
+        assert_eq!(parse_to_anthropic_response(t).unwrap()["stop_reason"], "end_turn");
+    }
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::build_tool_grammar;
+
+    #[test]
+    fn none_when_no_tools() {
+        assert!(build_tool_grammar(&serde_json::json!([])).is_none());
+        assert!(build_tool_grammar(&serde_json::json!(null)).is_none());
+    }
+
+    #[test]
+    fn enumerates_catalog_tool_names() {
+        let tools = serde_json::json!([
+            { "name": "get_doc_stats", "input_schema": {} },
+            { "name": "rewrite_selection", "input_schema": {} },
+        ]);
+        let g = build_tool_grammar(&tools).expect("grammar");
+        // Each tool name appears as a quoted GBNF string-literal alternative.
+        assert!(g.contains(r#""\"get_doc_stats\"""#));
+        assert!(g.contains(r#""\"rewrite_selection\"""#));
+        assert!(g.contains(" | "));
+        // The wrapper forces the tool_call shape and closing tag.
+        assert!(g.contains(r#""\"name\"""#));
+        assert!(g.contains(r#""\"arguments\"""#));
+        assert!(g.contains("</tool_call>"));
+        // No regex `pattern` rules (llama.cpp rejects those).
+        assert!(!g.contains("pattern"));
     }
 }

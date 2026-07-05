@@ -14,6 +14,7 @@
 
 mod ai_local;
 mod fonts;
+mod vault;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1910,7 +1911,12 @@ async fn docops_llm_call(
 ) -> Result<serde_json::Value, String> {
     // If a local model worker is running, route through it.
     // Streaming tokens are emitted as ai:stream-token events while this awaits.
-    if ai_state.worker.lock().unwrap().is_some() {
+    if ai_state
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
         return ai_local::run_local_infer(
             ai_state.worker.clone(),
             app,
@@ -1922,8 +1928,30 @@ async fn docops_llm_call(
         .await;
     }
 
-    let endpoint = std::env::var("LLM_ENDPOINT")
-        .unwrap_or_else(|_| "https://api.anthropic.com/v1/messages".to_string());
+    // No worker is running. If the user loaded a local model (and it since
+    // crashed or is mid-restart), we must NEVER silently ship the document text
+    // to a remote cloud provider — that's a privacy breach. Fail loudly instead
+    // so the user can reload the model.
+    if ai_state
+        .local_active
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(
+            "The local model stopped. Open AI settings and reload your model — \
+             your document is never sent to the cloud."
+                .to_string(),
+        );
+    }
+
+    // Reaching a remote provider requires an EXPLICIT LLM_ENDPOINT. We do not
+    // default to api.anthropic.com: a desktop user who never configured a cloud
+    // provider should never have their document POSTed to one.
+    let endpoint = std::env::var("LLM_ENDPOINT").map_err(|_| {
+        "No local model is loaded and no remote LLM_ENDPOINT is configured. \
+         Load a local model in AI settings, or set LLM_ENDPOINT to opt into a \
+         remote provider."
+            .to_string()
+    })?;
 
     let server_key = std::env::var("LLM_API_KEY")
         .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
@@ -2026,6 +2054,17 @@ pub fn run() {
             app.manage(DirtyState::default());
             app.manage(WatchState::default());
             app.manage(ai_local::AiLocalState::new());
+            // Bring the last-used local model back online in the background so
+            // AI works immediately after launch (the worker process dies with
+            // the app, so it must be re-spawned each start).
+            {
+                let ai_state = app.state::<ai_local::AiLocalState>();
+                ai_local::auto_load_downloaded_model(
+                    app.handle().clone(),
+                    ai_state.worker.clone(),
+                    ai_state.local_active.clone(),
+                );
+            }
 
             // Guard the launcher window too. In same-window open mode the
             // launcher ("main") navigates in-place into the editor, so without
@@ -2120,6 +2159,10 @@ pub fn run() {
             ai_local::ai_get_active_model,
             ai_local::ai_local_infer,
             fonts::resolve_system_font,
+            vault::identity_get,
+            vault::identity_set,
+            vault::token_get,
+            vault::token_set,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -2182,6 +2225,48 @@ fn urlencoding_lite(s: &str) -> String {
 // These exercise the real filesystem behaviour (not mocks) of the extracted
 // `*_impl` helpers, with emphasis on the safety invariant: the real file is
 // only touched by the final atomic rename, so an aborted save never damages it.
+#[cfg(test)]
+mod docops_llm_tests {
+    use super::*;
+
+    /// The DocOps frontend sends the LLM payload nested under `args` with
+    /// camelCase fields (`maxTokens` / `apiKey`). Guard that deserialization
+    /// contract — a mismatch surfaced at runtime as
+    /// "missing required key args" / dropped fields and broke every AI call.
+    #[test]
+    fn docops_llm_args_deserializes_camelcase_payload() {
+        let json = serde_json::json!({
+            "model": "qwen2.5-1.5b-q4",
+            "system": "You are a writing assistant.",
+            "messages": [{ "role": "user", "content": "Summarize this." }],
+            "tools": [],
+            "maxTokens": 512,
+            "apiKey": ""
+        });
+        let args: DocopsLlmArgs = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(args.model, "qwen2.5-1.5b-q4");
+        assert_eq!(args.max_tokens, 512);
+        assert_eq!(args.api_key, "");
+        assert!(args.messages.is_array());
+    }
+
+    /// The inline actions + panel send a user message whose `content` is a plain
+    /// string. The native prompt builder must accept that and emit a valid Qwen
+    /// chatml prompt carrying the system + user text.
+    #[test]
+    fn build_qwen_prompt_handles_string_content() {
+        let messages = serde_json::json!([{ "role": "user", "content": "Summarize the report." }]);
+        let tools = serde_json::json!([]);
+        let prompt =
+            ai_local::build_qwen_prompt("You are a writing assistant.", &messages, &tools)
+                .expect("prompt builds");
+        assert!(prompt.contains("<|im_start|>system"));
+        assert!(prompt.contains("You are a writing assistant."));
+        assert!(prompt.contains("<|im_start|>user"));
+        assert!(prompt.contains("Summarize the report."));
+    }
+}
+
 #[cfg(test)]
 mod save_tests {
     use super::*;
