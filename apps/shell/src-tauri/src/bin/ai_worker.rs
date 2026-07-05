@@ -227,10 +227,14 @@ fn run_request(
         }
 
         // 256 covers any realistic single-token piece (8 overflowed on multibyte
-        // tokens, returning InsufficientBufferSpace).
-        let bytes = model
-            .token_to_piece_bytes(tok, 256, false, None)
-            .map_err(|e| format!("piece: {e}"))?;
+        // tokens, returning InsufficientBufferSpace). Some tokens have a vocab
+        // type this build can't render to a piece ("Unknown Token Type"); skip
+        // those (emit nothing) but keep decoding, so one odd token can't abort
+        // the whole generation.
+        let bytes = match model.token_to_piece_bytes(tok, 256, false, None) {
+            Ok(b) => b,
+            Err(_) => Vec::new(),
+        };
         byte_buf.extend_from_slice(&bytes);
 
         // Emit only the complete-UTF-8 prefix; keep any dangling multibyte tail
