@@ -317,6 +317,23 @@ jobs:
         working-directory: apps/shell
         run: pnpm build
 
+      - name: Build universal ai-worker sidecar
+        working-directory: apps/shell/src-tauri
+        run: |
+          set -euo pipefail
+          # The `ai-worker` sidecar is a second [[bin]] that Tauri bundles into
+          # the .app, but `cargo tauri build --target universal-apple-darwin`
+          # only builds/lipos the main binary. Build the sidecar for both arches
+          # and lipo it into the universal release dir so the bundler can copy it
+          # (otherwise: "failed to copy binary ... universal-apple-darwin/release/ai-worker").
+          cargo build --release --bin ai-worker --target aarch64-apple-darwin
+          cargo build --release --bin ai-worker --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/ai-worker \
+            target/aarch64-apple-darwin/release/ai-worker \
+            target/x86_64-apple-darwin/release/ai-worker
+          file target/universal-apple-darwin/release/ai-worker
+
       - name: Build Tauri bundles
         working-directory: apps/shell/src-tauri
         env:
