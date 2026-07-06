@@ -1187,6 +1187,21 @@ async fn pick_open_document(app: AppHandle) -> Result<Option<String>, String> {
     Ok(chosen.map(|p| p.to_string_lossy().to_string()))
 }
 
+/// Native folder picker for on-device workspace RAG. Returns the chosen folder
+/// path (the editor then calls `read_workspace_folder` on it), or None if
+/// dismissed.
+#[tauri::command]
+async fn pick_workspace_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+    app.dialog().file().pick_folder(move |p| {
+        let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
+    });
+    let chosen = rx
+        .recv_timeout(Duration::from_secs(120))
+        .map_err(|_| "folder dialog timed out or was dismissed".to_string())?;
+    Ok(chosen.map(|p| p.to_string_lossy().to_string()))
+}
+
 /// Export the calling window's current page to a real PDF via the platform
 /// webview's native print-to-PDF, written to a user-chosen path. Routes like
 /// Save As (native dialog) but produces a selectable-text PDF rather than the
@@ -2138,6 +2153,7 @@ pub fn run() {
             is_update_supported,
             open_external,
             pick_open_document,
+            pick_workspace_folder,
             pick_save_path,
             export_pdf,
             write_recovery,
