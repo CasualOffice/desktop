@@ -55,7 +55,8 @@ pub fn read_workspace_folder(path: String) -> Result<Vec<WorkspaceDocDto>, Strin
 
         let text = match ext.as_str() {
             "docx" => std::fs::read(&p).ok().and_then(|b| docx_to_text(&b).ok()),
-            "txt" | "md" | "markdown" | "text" => std::fs::read_to_string(&p).ok(),
+            "xlsx" | "xlsm" => std::fs::read(&p).ok().and_then(|b| xlsx_to_text(&b).ok()),
+            "txt" | "md" | "markdown" | "text" | "csv" | "tsv" => std::fs::read_to_string(&p).ok(),
             _ => None,
         };
 
@@ -86,6 +87,22 @@ fn docx_to_text(bytes: &[u8]) -> Result<String, String> {
     Ok(xml_body_to_text(&xml))
 }
 
+/// Extract plain text from a .xlsx (zip) via the shared-string table — the
+/// labels, headers, and text cells. Enough for retrieval + citation (numbers
+/// live in the sheet XML without their column context, so we skip them).
+fn xlsx_to_text(bytes: &[u8]) -> Result<String, String> {
+    let mut zip =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("zip: {e}"))?;
+    let mut xml = String::new();
+    zip.by_name("xl/sharedStrings.xml")
+        .map_err(|_| "no sharedStrings.xml".to_string())?
+        .read_to_string(&mut xml)
+        .map_err(|e| format!("read sharedStrings.xml: {e}"))?;
+    // Each shared string is an <si>; separate them by newline so distinct cells
+    // become distinct lines for the chunker.
+    Ok(unescape_xml(&strip_tags(&xml.replace("</si>", "\n"))))
+}
+
 /// Turn WordprocessingML body XML into plain text: paragraphs → blank lines,
 /// breaks/tabs preserved, all other tags stripped, then XML entities decoded.
 fn xml_body_to_text(xml: &str) -> String {
@@ -95,10 +112,14 @@ fn xml_body_to_text(xml: &str) -> String {
         .replace("<w:br />", "\n")
         .replace("<w:tab/>", "\t")
         .replace("<w:tab />", "\t");
+    unescape_xml(&strip_tags(&with_breaks))
+}
 
-    let mut out = String::with_capacity(with_breaks.len() / 2);
+/// Drop everything between `<` and `>`, keeping only text nodes.
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() / 2);
     let mut in_tag = false;
-    for ch in with_breaks.chars() {
+    for ch in s.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
@@ -106,7 +127,7 @@ fn xml_body_to_text(xml: &str) -> String {
             _ => {}
         }
     }
-    unescape_xml(&out)
+    out
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -138,5 +159,15 @@ mod tests {
     fn decodes_xml_entities() {
         let xml = "<w:p><w:r><w:t>A &amp; B &lt;tag&gt;</w:t></w:r></w:p>";
         assert!(xml_body_to_text(xml).contains("A & B <tag>"));
+    }
+
+    #[test]
+    fn extracts_shared_strings_from_xlsx() {
+        // Mirrors xlsx_to_text's transform on a sharedStrings.xml body, including
+        // a multi-run cell (<si> with several <r><t>…).
+        let xml = r#"<sst><si><t>Revenue</t></si><si><r><t>Q3 </t></r><r><t>2026</t></r></si></sst>"#;
+        let text = unescape_xml(&strip_tags(&xml.replace("</si>", "\n")));
+        assert!(text.contains("Revenue"));
+        assert!(text.contains("Q3 2026"));
     }
 }
