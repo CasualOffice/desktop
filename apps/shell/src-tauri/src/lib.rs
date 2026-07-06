@@ -15,6 +15,7 @@
 mod ai_local;
 mod fonts;
 mod vault;
+mod workspace_index;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2162,6 +2163,7 @@ pub fn run() {
             ai_local::ai_list_models,
             ai_local::ai_download_model,
             ai_local::ai_delete_model,
+            workspace_index::read_workspace_folder,
             ai_local::ai_load_model,
             ai_local::ai_unload_model,
             ai_local::ai_get_active_model,
