@@ -706,7 +706,7 @@ function askOpenChoice(kind: DocKind, filePath: string | null) {
  *  re-render without re-hitting Rust on every keystroke. */
 let lastRecentList: RecentFile[] = [];
 let recentSearchQuery = "";
-let recentTypeFilter: "all" | "docx" | "sheets" = "all";
+let recentTypeFilter: "all" | "docx" | "sheets" | "pdf" = "all";
 /** Tracks the recents fetch lifecycle so render can show a loading
  *  spinner or a distinct error state instead of the empty placeholder. */
 let recentsLoadState: "idle" | "loading" | "error" = "idle";

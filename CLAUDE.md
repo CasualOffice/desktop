@@ -4,8 +4,8 @@ Working rules for AI coding sessions inside this repo.
 
 ## What this repo is
 
-A Tauri 2 desktop shell that wraps two existing browser editors into one
-single-user app for `.docx` and `.xlsx` files. Local-only — no auth, no
+A Tauri 2 desktop shell that wraps existing browser editors into one
+single-user app for `.docx`, `.xlsx`, and `.pdf` files. Local-only — no auth, no
 network sync, no database. Files live on disk; the shell saves to and reads
 from the user's filesystem through native OS dialogs.
 
@@ -126,11 +126,28 @@ overwrite the chosen path.
   `window.__deskApp__?.isDesktop` — React 18 concurrent rendering can
   defer the swap effect past the 2-macrotask `setTimeout(0)` clear, so the
   swap finds an empty ref. The web build keeps its original GC.
+- **pdf editor (Casual PDF, github.com/CasualOffice/pdf) integration WIRED
+  (2026-07-09).** Third editor, mounted at `/pdf/index.html`; checked out
+  in-tree as `pdf/` (gitignored, like `docx/`/`sheets/`) and built by
+  `scripts/build-pdf.sh` (`PAGES_BASE=./` → relative asset base for the
+  subpath mount) → `copy-editors.sh` pulls its `dist/` into `public/pdf/`.
+  All Rust plumbing is generic + already present: `DocKind::Pdf`
+  (`.pdf` → `pdf/index.html`, title "PDF"), the file association in
+  `tauri.conf.json`, chunked load/atomic-save/recovery, `add_recent_file`,
+  and `resolve_system_font` (the PDF text-editor embeds the genuine local
+  face). The editor's `desk-bridge-bootstrap.ts` consumes the SAME command
+  set as docx/sheets — all 18 verified present. Launcher now lists PDFs
+  (Open-file card, recents "PDFs" filter, drag-drop copy). **PDF is
+  open-only** — no "New PDF" card (a blank PDF isn't a meaningful new doc;
+  you open existing ones). PDF editing is fully in-browser (PDFium-WASM), so
+  no PDF-specific native commands beyond the shared set. Note: verified via
+  the build→copy pipeline + command-contract + `tsc`; a full `cargo tauri`
+  runtime smoke-test on a built binary is follow-up.
 - One Tauri window per document (no tabs, no iframes). Launcher window
   stays open as the home base.
 - File associations declared in `tauri.conf.json` for `.docx`/`.xlsx`/
-  `.xlsm` — once installed via `.deb` / `.AppImage`, the OS offers Casual
-  Office as an opener.
+  `.xlsm`/`.pdf` — once installed via `.deb` / `.AppImage`, the OS offers
+  Casual Office as an opener.
 - DevTools enabled in release (`tauri = { features = ["devtools"] }`).
   Right-click any window → Inspect Element.
 - Windows + macOS targets not yet built — Tauri 2 cross-OS should work;
