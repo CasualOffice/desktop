@@ -313,7 +313,7 @@
               </span>
               <div>
                 <div class="card-title">Open file</div>
-                <div class="card-sub">.docx, .txt, .md, .xlsx, .ods, .csv, .tsv</div>
+                <div class="card-sub">.pdf, .docx, .txt, .md, .xlsx, .ods, .csv, .tsv</div>
               </div>
             </button>
           </section>
@@ -332,6 +332,7 @@
                   <button class="filter-btn active" data-filter="all" type="button" role="tab" aria-selected="true">All</button>
                   <button class="filter-btn" data-filter="docx" type="button" role="tab" aria-selected="false">Documents</button>
                   <button class="filter-btn" data-filter="sheets" type="button" role="tab" aria-selected="false">Spreadsheets</button>
+                  <button class="filter-btn" data-filter="pdf" type="button" role="tab" aria-selected="false">PDFs</button>
                 </div>
                 <button id="clear-recents" type="button" class="link">Clear all</button>
               </div>
@@ -342,7 +343,7 @@
 
           <section id="empty" class="empty" hidden>
             <p>No recent files yet — open one to get started.</p>
-            <p class="hint">You can also drag a <code>.docx</code> or <code>.xlsx</code> onto this window.</p>
+            <p class="hint">You can also drag a <code>.pdf</code>, <code>.docx</code> or <code>.xlsx</code> onto this window.</p>
           </section>
 
           <!-- Recents loading state — shown while the first fetch is in flight. -->
@@ -416,7 +417,7 @@
           <path d="M5 21h14a2 2 0 0 0 2-2v-3"/><path d="M3 16v3a2 2 0 0 0 2 2"/>
         </svg>
         <div class="drop-title" id="drop-title">Drop to open</div>
-        <div class="drop-sub" id="drop-sub">.docx · .xlsx · .ods · .csv · .tsv</div>
+        <div class="drop-sub" id="drop-sub">.pdf · .docx · .xlsx · .ods · .csv · .tsv</div>
       </div>
     </div>
 
