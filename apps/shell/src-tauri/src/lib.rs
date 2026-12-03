@@ -14,6 +14,7 @@
 
 mod ai_local;
 mod fonts;
+mod print;
 mod vault;
 mod workspace_index;
 
@@ -2185,6 +2186,7 @@ pub fn run() {
             ai_local::ai_get_active_model,
             ai_local::ai_local_infer,
             fonts::resolve_system_font,
+            print::print_pdf,
             vault::identity_get,
             vault::identity_set,
             vault::token_get,
