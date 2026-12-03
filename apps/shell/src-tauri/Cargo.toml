@@ -71,8 +71,12 @@ keyring = { version = "3", features = ["apple-native"] }
 # objc2 versions Tauri 2.11 / wry 0.55 resolve so `with_webview().inner()` works.
 objc2 = "0.6"
 objc2-web-kit = { version = "0.3.2", features = ["WKWebView", "WKPDFConfiguration", "block2"] }
-objc2-foundation = { version = "0.3", features = ["NSData", "NSError"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSError", "NSString", "NSURL"] }
 block2 = "0.6"
+# Native PDF printing (`print_pdf`): PDFKit's PDFDocument print operation →
+# the standard NSPrintOperation print panel. Same objc2 0.3 generation as above.
+objc2-app-kit = { version = "0.3.2", features = ["NSPrintOperation", "NSPrintInfo"] }
+objc2-pdf-kit = { version = "0.3.2", features = ["PDFDocument", "objc2-app-kit"] }
 
 # Linux/WebKitGTK: WebKitPrintOperation → PDF file. Pinned to Tauri/wry's
 # webkit2gtk so with_webview().inner() matches. (Compiled on the Linux CI.)
@@ -86,7 +90,8 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 # Windows/WebView2: ICoreWebView2_7::PrintToPdf. (Compiled on the Windows CI.)
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation"] }
+# Win32_UI_Shell + WindowsAndMessaging: ShellExecuteW "print" verb (`print_pdf`).
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Native vault — Windows Credential Manager. Blobs are capped at 2560 bytes, so
 # vault.rs stores secrets chunked across multiple entries. See src/vault.rs.
 keyring = { version = "3", features = ["windows-native"] }

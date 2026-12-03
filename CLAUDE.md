@@ -112,6 +112,7 @@ overwrite the chosen path.
 | `apps/shell/src-tauri/Cargo.toml` | `tauri = { features = ["devtools"] }` — right-click → Inspect works in release builds |
 | `apps/shell/src-tauri/tauri.conf.json` | Window config, `withGlobalTauri: true`, `fileAssociations` for OS default-app registration |
 | `apps/shell/src-tauri/capabilities/default.json` | IPC permission set |
+| `apps/shell/src-tauri/src/print.rs` (+ `print/{macos,windows}.rs`) | `print_pdf`: native printing of a PDF the editor hands over — GTK print dialog (Linux), PDFKit/NSPrintOperation panel (macOS), shell `print` verb (Windows); falls back to the default viewer |
 | `apps/shell/public/docx/`, `public/sheets/` | Built editor dists copied by `scripts/copy-editors.sh` (gitignored) |
 | `docx/docx-editor/examples/vite/src/desk-bridge-bootstrap.ts` | docx-side bootstrap (top-level Tauri mode; iframe mode kept for symmetry) |
 | `sheets/apps/web/src/desk-bridge-bootstrap.ts` | sheets-side bootstrap (mirror of docx) |
