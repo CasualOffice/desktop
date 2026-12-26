@@ -721,18 +721,12 @@ const recentClickLock = new Set<string>();
 function groupKeyFor(epochSecs: number): string {
   const now = new Date();
   const then = new Date(epochSecs * 1000);
-  const startOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  ).getTime();
-  const oneDay = 86400_000;
-  const diffDays = Math.floor(
-    (startOfToday -
-      new Date(then.getFullYear(), then.getMonth(), then.getDate()).getTime()) /
-      oneDay,
-  );
-  if (epochSecs * 1000 >= startOfToday) return "today";
+  // Map each local calendar date to UTC midnight before subtracting. Local
+  // midnights may be 23 or 25 hours apart across daylight-saving changes.
+  const dateKey = (date: Date) =>
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const diffDays = (dateKey(now) - dateKey(then)) / 86400_000;
+  if (diffDays <= 0) return "today";
   if (diffDays === 1) return "yesterday";
   if (diffDays <= 7) return "this-week";
   if (diffDays <= 30) return "this-month";
